@@ -1,0 +1,40 @@
+# Render Blueprint: New + -> Blueprint -> pick this repo.
+# Values marked `sync: false` are asked for in the dashboard (they are secrets).
+services:
+  - type: web                 # must be "web" for the free plan (workers are paid)
+    name: tempmail-bot
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python app.py
+    healthCheckPath: /health
+    # If you ever back up into THIS SAME repo, uncomment so backup commits
+    # don't trigger a redeploy loop (a separate data repo is the better fix):
+    # buildFilter:
+    #   paths: ["**"]
+    #   ignoredPaths: ["data/**"]
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: BOT_TOKEN
+        sync: false
+      - key: ADMIN_IDS
+        sync: false
+      - key: GITHUB_TOKEN
+        sync: false
+      - key: GITHUB_REPO
+        sync: false
+      - key: TG_API_ID
+        sync: false
+      - key: TG_API_HASH
+        sync: false
+      - key: GITHUB_BRANCH
+        value: main
+      - key: GITHUB_DB_PATH
+        value: data/tempmail_bot.db
+      - key: BACKUP_INTERVAL
+        value: "180"
+      - key: PING_INTERVAL
+        value: "300"
+      - key: OPEN_ACCESS
+        value: "1"
