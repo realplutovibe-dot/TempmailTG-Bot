@@ -1433,6 +1433,13 @@ def init_db():
                 key   TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS domain_status (
+                domain     TEXT PRIMARY KEY,
+                provider   TEXT NOT NULL,
+                working    INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL
+            );
         """)
 
         # ── Migration: store raw_html on received_messages for on-demand HTML export ──
@@ -3349,9 +3356,81 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show_domain_picker(update, context, edit=True, page=page)
         return
 
+    # ── Provider check marking actions (admin only) ──
+    if data.startswith("pchk:"):
+        if not is_admin(user.id):
+            await context.bot.send_message(
+                chat_id=user.id, text=unauthorized_text(), parse_mode='HTML'
+            )
+            return
+        action = data.split(":", 1)[1]
+        rec = LAST_PROVIDER_CHECK.get(user.id) or {}
+        items = rec.get("results") or []
+
+        if action == "apply_all":
+            if not items:
+                await context.bot.send_message(
+                    chat_id=user.id,
+                    text="ℹ️ Run /providercheck first to get live domain results.",
+                    parse_mode='HTML',
+                )
+                return
+            db_set_many_domain_statuses(
+                [(it["domain"], it["provider"], it["ok"]) for it in items]
+            )
+        elif action == "all_on":
+            targets = items if items else [{"domain": r["domain"], "provider": r["provider"]} for r in _get_domains()]
+            db_set_many_domain_statuses([(it["domain"], it["provider"], True) for it in targets])
+        elif action == "all_off":
+            targets = items if items else [{"domain": r["domain"], "provider": r["provider"]} for r in _get_domains()]
+            db_set_many_domain_statuses([(it["domain"], it["provider"], False) for it in targets])
+        elif action.startswith("toggle:"):
+            try:
+                t_idx = int(action.split(":", 1)[1])
+            except ValueError:
+                return
+            if 0 <= t_idx < len(items):
+                it = items[t_idx]
+                cur = is_domain_working(it["domain"])
+                db_set_domain_status(it["domain"], it["provider"], not cur)
+        elif action == "custom_text":
+            PENDING_DOMAIN_MARK[user.id] = {
+                "mode": "text_input",
+                "msg_id": getattr(query.message, "message_id", None),
+            }
+            await context.bot.send_message(
+                chat_id=user.id,
+                text=(
+                    "✏️ <b>Mark Domains for Users</b>\n\n"
+                    "Send domain names with <code>+</code> (active ✅) or <code>-</code> (inactive ❌), separated by spaces or commas.\n"
+                    "Example: <code>-chd.com, +ueu7rifj.com</code>"
+                ),
+                parse_mode='HTML',
+            )
+            return
+
+        updated_text = _format_providercheck_report(items) if items else (
+            "✅ <b>Domain statuses updated for users!</b>\nUse /domain to view ✅ / ❌ buttons."
+        )
+        updated_kb = _build_providercheck_mark_keyboard(user.id)
+        if len(updated_text) > 3950:
+            updated_text = updated_text[:3930] + "\n<i>…truncated</i>"
+        try:
+            await query.edit_message_text(updated_text, parse_mode='HTML', reply_markup=updated_kb)
+        except Exception:
+            await context.bot.send_message(chat_id=user.id, text=updated_text, parse_mode='HTML', reply_markup=updated_kb)
+        return
+
     # ── Domain chosen -> random or custom ──
     if data.startswith("dom:"):
         domain = data.split(":", 1)[1]
+        if not is_admin(user.id) and not is_domain_working(domain):
+            await context.bot.send_message(
+                chat_id=user.id,
+                text=f"❌ <b>Domain Inactive</b>\n\n<code>@{esc(domain)}</code> is currently marked as not working.",
+                parse_mode='HTML',
+            )
+            return
         PENDING.pop(user.id, None)
         PENDING_DOMAIN.pop(user.id, None)
         try:
@@ -3598,6 +3677,44 @@ async def text_input_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     if not is_admin(user.id) and is_maintenance():
         await update.message.reply_text(maintenance_notice_text(), parse_mode='HTML')
+        return
+
+    dom_mark_state = PENDING_DOMAIN_MARK.pop(user.id, None)
+    if dom_mark_state and is_admin(user.id):
+        raw_txt = (update.message.text or "").strip()
+        tokens = re.split(r"[,\s]+", raw_txt)
+        applied = []
+        for tok in tokens:
+            t = tok.strip().lstrip("@").lower()
+            if not t:
+                continue
+            if t.startswith("-"):
+                d_clean = t[1:].lstrip("@")
+                if d_clean:
+                    db_set_domain_status(d_clean, provider_for_domain(d_clean) or "custom", False)
+                    applied.append(f"❌ <code>{esc(d_clean)}</code>")
+            elif t.startswith("+"):
+                d_clean = t[1:].lstrip("@")
+                if d_clean:
+                    db_set_domain_status(d_clean, provider_for_domain(d_clean) or "custom", True)
+                    applied.append(f"✅ <code>{esc(d_clean)}</code>")
+            else:
+                db_set_domain_status(t, provider_for_domain(t) or "custom", True)
+                applied.append(f"✅ <code>{esc(t)}</code>")
+
+        if applied:
+            rec = LAST_PROVIDER_CHECK.get(user.id) or {}
+            items = rec.get("results") or []
+            reply_txt = (
+                "✅ <b>Updated Domain Statuses:</b>\n"
+                + "\n".join(applied)
+                + "\n\n"
+                + (_format_providercheck_report(items) if items else "")
+            )
+            kb = _build_providercheck_mark_keyboard(user.id) if items else None
+            await update.message.reply_text(reply_txt[:3950], parse_mode='HTML', reply_markup=kb)
+        else:
+            await update.message.reply_text("ℹ️ No valid domains found in input.", parse_mode='HTML')
         return
 
     action = PENDING.get(user.id)
@@ -3970,11 +4087,15 @@ def build_domain_keyboard(page: int = 0):
     chunk = rows[start:start + DOMAIN_PER_PAGE]
 
     kb, pair = [], []
+    marked_map = db_get_domain_statuses()
     for i, r in enumerate(chunk):
         idx = start + i
-        pair.append(B("@" + r["domain"], cb="dom:" + r["domain"],
-                      icon=_DOM_ICONS[idx % len(_DOM_ICONS)],
-                      style=_DOM_STYLES[idx % len(_DOM_STYLES)]))
+        dom_name = r["domain"]
+        is_ok = marked_map.get(dom_name.lower(), True)
+        prefix_tick = "✅" if is_ok else "❌"
+        pair.append(B(f"{prefix_tick} @{dom_name}", cb="dom:" + dom_name,
+                      icon="check" if is_ok else "cross",
+                      style=SUCCESS if is_ok else DANGER))
         if len(pair) == 2:
             kb.append(pair)
             pair = []
@@ -4523,9 +4644,13 @@ async def domain_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⚠️ Domain fetch nahi hua — dobara try karein.", parse_mode='HTML')
         return
 
+    marked_map = db_get_domain_statuses()
     lines = ["🌐 <b>Available Domains</b>", ""]
     for r in rows:
-        lines.append(f"• <code>@{esc(r['domain'])}</code>")
+        d_low = r["domain"].lower()
+        is_ok = marked_map.get(d_low, True)
+        mark_sym = "✅" if is_ok else "❌"
+        lines.append(f"{mark_sym} <code>@{esc(r['domain'])}</code>")
     lines.append("")
     lines.append(f"✨ <b>Total: {len(rows)} domains</b>")
     lines.append("")
@@ -4590,7 +4715,7 @@ async def history_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ── /providercheck (admin only) ───────────────────────────────
 async def providercheck_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Admin-only: run live health check across all mail providers in PROVIDERS."""
+    """Admin-only: check every domain per provider and let admin mark status for users."""
     user = update.effective_user
     upsert_user(user.id, user.username, user.full_name)
 
@@ -4599,94 +4724,238 @@ async def providercheck_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     status_msg = await update.message.reply_text(
-        "⏳ Running live provider health check...", parse_mode='HTML'
+        "☑️ Checking all domains across all providers...", parse_mode='HTML'
     )
 
-    def _run_checks():
-        lines = []
-        run_tag = int(time.time()) % 100000
-
-        for idx, (key, provider) in enumerate(PROVIDERS.items()):
-            dom_status = "FAIL"
-            create_status = "FAIL"
-            inbox_status = "FAIL"
-            detail = ""
-            domains = []
-
-            # 1. Test domains()
-            t0 = time.perf_counter()
-            try:
-                domains = provider["domains"]() or []
-                ms = (time.perf_counter() - t0) * 1000
-                if domains:
-                    dom_status = f"OK ({len(domains)}, {ms:.0f}ms)"
-                else:
-                    dom_status = f"EMPTY ({ms:.0f}ms)"
-            except Exception as exc:
-                ms = (time.perf_counter() - t0) * 1000
-                dom_status = f"ERR ({ms:.0f}ms)"
-                detail = f"dom: {type(exc).__name__}: {str(exc)[:80]}"
-
-            # 2. Test create()
-            mailbox = None
-            chosen_domain = domains[0] if domains else None
-            t1 = time.perf_counter()
-            try:
-                mailbox = provider["create"](f"chk{run_tag}{idx}", chosen_domain)
-                ms = (time.perf_counter() - t1) * 1000
-                if mailbox and mailbox.get("email"):
-                    create_status = f"OK ({ms:.0f}ms)"
-                else:
-                    create_status = f"EMPTY ({ms:.0f}ms)"
-            except Exception as exc:
-                ms = (time.perf_counter() - t1) * 1000
-                create_status = f"ERR ({ms:.0f}ms)"
-                if not detail:
-                    detail = f"create: {type(exc).__name__}: {str(exc)[:80]}"
-
-            # 3. Test messages()
-            if mailbox:
-                t2 = time.perf_counter()
-                try:
-                    msgs = provider["messages"](mailbox)
-                    ms = (time.perf_counter() - t2) * 1000
-                    if isinstance(msgs, list):
-                        inbox_status = f"OK ({len(msgs)}, {ms:.0f}ms)"
-                    else:
-                        inbox_status = f"BAD_RET ({ms:.0f}ms)"
-                except Exception as exc:
-                    ms = (time.perf_counter() - t2) * 1000
-                    inbox_status = f"ERR ({ms:.0f}ms)"
-                    if not detail:
-                        detail = f"inbox: {type(exc).__name__}: {str(exc)[:80]}"
-
-            line = (
-                f"• <b>{esc(key)}</b>\n"
-                f"  Domains: <code>{esc(dom_status)}</code> | "
-                f"Create: <code>{esc(create_status)}</code> | "
-                f"Inbox: <code>{esc(inbox_status)}</code>"
-            )
-            if detail:
-                line += f"\n  Note: <code>{esc(detail)}</code>"
-            lines.append(line)
-
-        return lines
-
     try:
-        results = await asyncio.to_thread(_run_checks)
-        report = "🩺 <b>Provider Health Check</b>\n\n" + "\n\n".join(results)
+        results = await asyncio.to_thread(_run_full_domain_health_check)
+        LAST_PROVIDER_CHECK[user.id] = {"results": results, "ts": time.time()}
+        report = _format_providercheck_report(results)
+        kb = _build_providercheck_mark_keyboard(user.id)
         if len(report) > 3950:
             report = report[:3930] + "\n<i>…truncated</i>"
         try:
-            await status_msg.edit_text(report, parse_mode='HTML')
+            await status_msg.edit_text(report, parse_mode='HTML', reply_markup=kb)
         except Exception:
-            await update.message.reply_text(report, parse_mode='HTML')
+            await update.message.reply_text(report, parse_mode='HTML', reply_markup=kb)
     except Exception as exc:
-        err_text = f"❌ Health check failed: <code>{esc(type(exc).__name__)}: {esc(str(exc)[:120])}</code>"
+        err_text = f"❌ Provider check failed: <code>{esc(type(exc).__name__)}: {esc(str(exc)[:120])}</code>"
         try:
             await status_msg.edit_text(err_text, parse_mode='HTML')
         except Exception:
             await update.message.reply_text(err_text, parse_mode='HTML')
+
+
+
+# ── Domain status persistence & health check helpers ──────────
+LAST_PROVIDER_CHECK = {}  # user_id -> { "results": [ {provider, label, domain, sample_email, ok, reason} ], "ts": float }
+PENDING_DOMAIN_MARK = {}  # user_id -> { "mode": "toggle_list" | "text_input", "msg_id": int | None }
+
+
+def db_set_domain_status(domain: str, provider: str, working: bool):
+    dom = (domain or "").strip().lower()
+    if not dom:
+        return
+    now = now_ist()
+    with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO domain_status (domain, provider, working, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(domain) DO UPDATE SET
+                provider   = excluded.provider,
+                working    = excluded.working,
+                updated_at = excluded.updated_at
+            """,
+            (dom, provider or "unknown", 1 if working else 0, now),
+        )
+
+
+def db_set_many_domain_statuses(items):
+    """items: iterable of (domain, provider, working_bool)"""
+    now = now_ist()
+    with get_db() as conn:
+        for dom, prov, ok in items:
+            d = (dom or "").strip().lower()
+            if not d:
+                continue
+            conn.execute(
+                """
+                INSERT INTO domain_status (domain, provider, working, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(domain) DO UPDATE SET
+                    provider   = excluded.provider,
+                    working    = excluded.working,
+                    updated_at = excluded.updated_at
+                """,
+                (d, prov or "unknown", 1 if ok else 0, now),
+            )
+
+
+def db_get_domain_statuses() -> dict:
+    """Return {domain_lower: bool(working)} for explicitly marked/checked domains."""
+    out = {}
+    try:
+        with get_db(track=False) as conn:
+            rows = conn.execute("SELECT domain, working FROM domain_status").fetchall()
+        for r in rows:
+            out[(r["domain"] or "").strip().lower()] = bool(r["working"])
+    except Exception as e:
+        print(f"db_get_domain_statuses error: {e}")
+    return out
+
+
+def is_domain_working(domain: str) -> bool:
+    """True if domain is marked working (or not yet marked inactive)."""
+    dom = (domain or "").strip().lower()
+    if not dom:
+        return True
+    statuses = db_get_domain_statuses()
+    if dom in statuses:
+        return statuses[dom]
+    return True
+
+
+def _run_full_domain_health_check():
+    """Test every domain for every provider in PROVIDERS and return structured results."""
+    results = []
+    run_tag = int(time.time()) % 100000
+
+    for p_idx, (key, provider) in enumerate(PROVIDERS.items()):
+        label = provider.get("label") or key
+        try:
+            domains = provider["domains"]() or []
+        except Exception as exc:
+            results.append({
+                "provider": key,
+                "label": label,
+                "domain": f"{key}-domains",
+                "sample_email": f"check{run_tag}{p_idx}@{key}",
+                "ok": False,
+                "reason": f"domains: {type(exc).__name__}",
+            })
+            continue
+
+        if not domains:
+            results.append({
+                "provider": key,
+                "label": label,
+                "domain": f"{key}-empty",
+                "sample_email": f"check{run_tag}{p_idx}@{key}",
+                "ok": False,
+                "reason": "no domains returned",
+            })
+            continue
+
+        for d_idx, dom in enumerate(domains):
+            clean_dom = str(dom).strip().lower()
+            sample_local = f"chk{run_tag}{p_idx}{d_idx}"
+            sample_email = f"{sample_local}@{clean_dom}"
+            ok = False
+            reason = ""
+
+            try:
+                mb = provider["create"](sample_local, clean_dom)
+                created_email = (mb or {}).get("email") or sample_email
+                sample_email = created_email
+                msgs = provider["messages"](mb)
+                if isinstance(msgs, list):
+                    ok = True
+                else:
+                    ok = False
+                    reason = "invalid inbox response"
+            except Exception as exc:
+                ok = False
+                reason = f"{type(exc).__name__}: {str(exc)[:60]}"
+
+            results.append({
+                "provider": key,
+                "label": label,
+                "domain": clean_dom,
+                "sample_email": sample_email,
+                "ok": ok,
+                "reason": reason,
+            })
+
+    return results
+
+
+def _format_providercheck_report(results, marked_map=None) -> str:
+    """Format grouped provider checklist with sample email + ✅ / ❌ tickbox style."""
+    if marked_map is None:
+        marked_map = db_get_domain_statuses()
+
+    grouped = {}
+    order = []
+    for item in results:
+        key = item["provider"]
+        if key not in grouped:
+            grouped[key] = {"label": item["label"], "items": []}
+            order.append(key)
+        grouped[key]["items"].append(item)
+
+    blocks = ["☑️ <b>Provider &amp; Domain Health Check</b>\n"]
+    total_ok = 0
+    total_all = len(results)
+
+    for key in order:
+        grp = grouped[key]
+        lines = [f"<b>{esc(grp['label'])} :</b>"]
+        for it in grp["items"]:
+            dom = it["domain"]
+            sample_addr = it["sample_email"]
+            eff_ok = marked_map.get(dom, it["ok"])
+            tick = "✅" if eff_ok else "❌"
+            if eff_ok:
+                total_ok += 1
+            lines.append(f"•<code>{esc(sample_addr)}</code>{tick}")
+        blocks.append("\n".join(lines))
+
+    blocks.append(
+        f"\n📊 <b>Summary:</b> <code>{total_ok}/{total_all}</code> active domains\n"
+        f"👇 <i>Mark domains for users below:</i>"
+    )
+    return "\n\n".join(blocks)
+
+
+def _build_providercheck_mark_keyboard(user_id: int):
+    """Build inline buttons to apply check results or toggle individual domains."""
+    rec = LAST_PROVIDER_CHECK.get(user_id) or {}
+    items = rec.get("results") or []
+    marked = db_get_domain_statuses()
+
+    rows = [
+        [
+            B("Apply All Checked", cb="pchk:apply_all", icon="check", style=SUCCESS),
+            B("Mark All ❌ Off", cb="pchk:all_off", icon="cross", style=DANGER),
+        ],
+        [
+            B("Mark All ✅ On", cb="pchk:all_on", icon="sparkles", style=PRIMARY),
+            B("Custom Mark", cb="pchk:custom_text", icon="gear", style=PRIMARY),
+        ],
+    ]
+
+    pair = []
+    for idx, it in enumerate(items[:20]):
+        dom = it["domain"]
+        cur_ok = marked.get(dom, it["ok"])
+        badge = "✅" if cur_ok else "❌"
+        short_dom = dom if len(dom) <= 18 else dom[:17] + "…"
+        pair.append(
+            B(
+                f"{badge} {short_dom}",
+                cb=f"pchk:toggle:{idx}",
+                style=SUCCESS if cur_ok else DANGER,
+            )
+        )
+        if len(pair) == 2:
+            rows.append(pair)
+            pair = []
+    if pair:
+        rows.append(pair)
+
+    rows.append([B("Done & Preview /domain", cb="cmd:domain", icon="globe", style=PRIMARY)])
+    return InlineKeyboardMarkup(rows)
 
 
 
