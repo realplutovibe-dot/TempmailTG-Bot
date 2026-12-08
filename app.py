@@ -3293,6 +3293,7 @@ COMMAND_MAP = {
     "importdb":   "import_db_cmd",
     "dbinfo":     "db_info_cmd",
     "exportjson": "export_json_cmd",
+    "providercheck": "providercheck_cmd",
     "maintenance":"maintenance_cmd",
     "inboxcheck": "inbox_check_cmd",
     "copyid":     "copy_id_cmd",
@@ -4587,6 +4588,108 @@ async def history_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ==================== MAIN ====================
 
+# ── /providercheck (admin only) ───────────────────────────────
+async def providercheck_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin-only: run live health check across all mail providers in PROVIDERS."""
+    user = update.effective_user
+    upsert_user(user.id, user.username, user.full_name)
+
+    if not is_admin(user.id):
+        await update.message.reply_text(unauthorized_text(), parse_mode='HTML')
+        return
+
+    status_msg = await update.message.reply_text(
+        "⏳ Running live provider health check...", parse_mode='HTML'
+    )
+
+    def _run_checks():
+        lines = []
+        run_tag = int(time.time()) % 100000
+
+        for idx, (key, provider) in enumerate(PROVIDERS.items()):
+            dom_status = "FAIL"
+            create_status = "FAIL"
+            inbox_status = "FAIL"
+            detail = ""
+            domains = []
+
+            # 1. Test domains()
+            t0 = time.perf_counter()
+            try:
+                domains = provider["domains"]() or []
+                ms = (time.perf_counter() - t0) * 1000
+                if domains:
+                    dom_status = f"OK ({len(domains)}, {ms:.0f}ms)"
+                else:
+                    dom_status = f"EMPTY ({ms:.0f}ms)"
+            except Exception as exc:
+                ms = (time.perf_counter() - t0) * 1000
+                dom_status = f"ERR ({ms:.0f}ms)"
+                detail = f"dom: {type(exc).__name__}: {str(exc)[:80]}"
+
+            # 2. Test create()
+            mailbox = None
+            chosen_domain = domains[0] if domains else None
+            t1 = time.perf_counter()
+            try:
+                mailbox = provider["create"](f"chk{run_tag}{idx}", chosen_domain)
+                ms = (time.perf_counter() - t1) * 1000
+                if mailbox and mailbox.get("email"):
+                    create_status = f"OK ({ms:.0f}ms)"
+                else:
+                    create_status = f"EMPTY ({ms:.0f}ms)"
+            except Exception as exc:
+                ms = (time.perf_counter() - t1) * 1000
+                create_status = f"ERR ({ms:.0f}ms)"
+                if not detail:
+                    detail = f"create: {type(exc).__name__}: {str(exc)[:80]}"
+
+            # 3. Test messages()
+            if mailbox:
+                t2 = time.perf_counter()
+                try:
+                    msgs = provider["messages"](mailbox)
+                    ms = (time.perf_counter() - t2) * 1000
+                    if isinstance(msgs, list):
+                        inbox_status = f"OK ({len(msgs)}, {ms:.0f}ms)"
+                    else:
+                        inbox_status = f"BAD_RET ({ms:.0f}ms)"
+                except Exception as exc:
+                    ms = (time.perf_counter() - t2) * 1000
+                    inbox_status = f"ERR ({ms:.0f}ms)"
+                    if not detail:
+                        detail = f"inbox: {type(exc).__name__}: {str(exc)[:80]}"
+
+            line = (
+                f"• <b>{esc(key)}</b>\n"
+                f"  Domains: <code>{esc(dom_status)}</code> | "
+                f"Create: <code>{esc(create_status)}</code> | "
+                f"Inbox: <code>{esc(inbox_status)}</code>"
+            )
+            if detail:
+                line += f"\n  Note: <code>{esc(detail)}</code>"
+            lines.append(line)
+
+        return lines
+
+    try:
+        results = await asyncio.to_thread(_run_checks)
+        report = "🩺 <b>Provider Health Check</b>\n\n" + "\n\n".join(results)
+        if len(report) > 3950:
+            report = report[:3930] + "\n<i>…truncated</i>"
+        try:
+            await status_msg.edit_text(report, parse_mode='HTML')
+        except Exception:
+            await update.message.reply_text(report, parse_mode='HTML')
+    except Exception as exc:
+        err_text = f"❌ Health check failed: <code>{esc(type(exc).__name__)}: {esc(str(exc)[:120])}</code>"
+        try:
+            await status_msg.edit_text(err_text, parse_mode='HTML')
+        except Exception:
+            await update.message.reply_text(err_text, parse_mode='HTML')
+
+
+
 def _ptb_main():
     print("=" * 40)
     print("🤖 Temp Mail Bot Starting...")
@@ -4634,6 +4737,7 @@ def _ptb_main():
     app.add_handler(CommandHandler("admin",       admin_panel_cmd))
     app.add_handler(CommandHandler("maintenance", maintenance_cmd))
     app.add_handler(CommandHandler("exportjson",  export_json_cmd))
+    app.add_handler(CommandHandler("providercheck", providercheck_cmd))
 
     # ── Inline button support ──
     app.add_handler(CallbackQueryHandler(button_handler))
@@ -5185,6 +5289,7 @@ def sync_bot_commands():
         {"command": "maintenance","description": "Toggle maintenance mode"},
         {"command": "dbinfo",     "description": "Database & backup status"},
         {"command": "exportjson", "description": "Export readable JSON backup"},
+        {"command": "providercheck","description": "Check mail provider health"},
         {"command": "backup",     "description": "Backup database to GitHub"},
     ]
     try:
@@ -5221,6 +5326,7 @@ COMMANDS = {
     "backup":     backup_gh_cmd,
     "dbinfo":     db_info_cmd,
     "exportjson": export_json_cmd,
+    "providercheck": providercheck_cmd,
     "maintenance":maintenance_cmd,
     "delete":     delete_email,
     "delall":     delete_all,
