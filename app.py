@@ -211,10 +211,17 @@ def _cached(provider, fetcher):
 TMIO_BASE = "https://api.internal.temp-mail.io/api/v3"
 
 
+BLOCKED_DOMAINS = {"olipii.com"}
+
+
 def _tmio_domains():
     r = _req("GET", f"{TMIO_BASE}/domains")
     if r.status_code == 200:
-        return [d["name"] for d in r.json().get("domains", []) if d.get("name")]
+        return [
+            d["name"]
+            for d in r.json().get("domains", [])
+            if d.get("name") and d["name"].strip().lower() not in BLOCKED_DOMAINS
+        ]
     return []
 
 
@@ -590,18 +597,27 @@ PROVIDERS = {
     },
 }
 
-DEFAULT_PROVIDER = "tempmailio"
+DEFAULT_PROVIDER = "mailtm"
 
 
 # ---------------------------------------------------------------------------
 #  public API used by the bot
 # ---------------------------------------------------------------------------
 
+TRUSTED_PROVIDER_ORDER = ["mailtm", "maildrop", "tempmailio", "inboxes", "guerrilla"]
+
+
 def all_domains():
-    """Return [{provider,label,domain}] for every provider."""
+    """Return [{provider,label,domain}] ordered with trusted providers first."""
     rows = []
-    for key, p in PROVIDERS.items():
+    ordered_keys = [k for k in TRUSTED_PROVIDER_ORDER if k in PROVIDERS] + [
+        k for k in PROVIDERS if k not in TRUSTED_PROVIDER_ORDER
+    ]
+    for key in ordered_keys:
+        p = PROVIDERS[key]
         for d in _cached(key, p["domains"]):
+            if (d or "").strip().lower() in BLOCKED_DOMAINS:
+                continue
             rows.append({"provider": key, "label": p["label"], "domain": d})
     return rows
 
