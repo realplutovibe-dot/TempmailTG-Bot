@@ -14,7 +14,7 @@ Required env vars:
     BOT_TOKEN         bot token from @BotFather            (REQUIRED)
 
 Recommended env vars:
-    ADMIN_IDS         comma-separated Telegram user IDs    (default: 6652975223)
+    ADMIN_IDS         comma-separated Telegram user IDs   
     TG_API_ID/TG_API_HASH   your own pair from my.telegram.org (defaults to a public pair)
     GITHUB_TOKEN, GITHUB_REPO   private repo used to back up the database
     BOT_USERNAME      only if you want to override the auto-detected username
@@ -1398,6 +1398,15 @@ def init_db():
                 active      INTEGER NOT NULL DEFAULT 1
             );
         """)
+
+        # ── Migration: store raw_html on received_messages for on-demand HTML export ──
+        msg_cols = [
+            row[1] for row in conn.execute("PRAGMA table_info(received_messages)").fetchall()
+        ]
+        if msg_cols and "raw_html" not in msg_cols:
+            conn.execute("ALTER TABLE received_messages ADD COLUMN raw_html TEXT")
+            print("✅ Migration: added raw_html column to received_messages table.")
+
     print("✅ Database initialized.")
 
 
@@ -1413,7 +1422,7 @@ OPEN_ACCESS = os.getenv("OPEN_ACCESS", "1").strip().lower() not in ("0", "false"
 
 
 def is_allowed(user_id: int) -> bool:
-    """Admins always allowed. Public mode me sab allowed. Warna allowlist."""
+    """Admins are always allowed; public mode allows everyone not banned, otherwise allowlist."""
     if is_admin(user_id):
         return True
     if is_banned(user_id):
@@ -1425,6 +1434,20 @@ def is_allowed(user_id: int) -> bool:
             "SELECT 1 FROM allowed_users WHERE user_id = ?", (user_id,)
         ).fetchone()
     return row is not None
+
+
+def _owns_email(user_id: int, email_id: str) -> bool:
+    """Admins can access all mailboxes; normal users can only access their own."""
+    if is_admin(user_id):
+        return True
+    data = temp_emails.get(email_id)
+    if data and data.get("created_by") == user_id:
+        return True
+    with get_db(track=False) as conn:
+        row = conn.execute(
+            "SELECT created_by FROM emails WHERE email_id = ?", (email_id,)
+        ).fetchone()
+    return bool(row and row["created_by"] == user_id)
 
 
 def db_allow_user(user_id: int, allowed_by: int):
@@ -1624,14 +1647,14 @@ def db_load_active_emails():
 
 # ── Message helpers ───────────────────────────────────────────
 
-def db_save_message(email_id, msg_id, from_addr, subject, body, otp, links, received_at):
+def db_save_message(email_id, msg_id, from_addr, subject, body, otp, links, received_at, raw_html=""):
     with get_db() as conn:
         try:
             conn.execute("""
                 INSERT INTO received_messages
-                    (email_id, msg_id, from_addr, subject, body, otp, links, received_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """, (email_id, msg_id, from_addr, subject, body, otp, json.dumps(links), received_at))
+                    (email_id, msg_id, from_addr, subject, body, otp, links, received_at, raw_html)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (email_id, msg_id, from_addr, subject, body, otp, json.dumps(links), received_at, raw_html))
         except sqlite3.IntegrityError:
             pass
 
@@ -1872,24 +1895,108 @@ def extract_otp(text):
     return match.group() if match else None
 
 
+from urllib.parse import urlparse
+
+_ASSET_EXT_RE = re.compile(
+    r"\.(?:png|jpe?g|gif|webp|svg|ico|bmp|css|js|mjs|woff2?|ttf|eot|otf|mp4|webm|mp3|wav|pdf|zip)(?:$|\?)",
+    re.I,
+)
+_NOISE_URL_RE = re.compile(
+    r"(?:unsubscribe|optout|opt-out|manage-preferences|email-preferences|tracking|pixel|beacon|"
+    r"open\.php|click\.php|fonts\.googleapis\.com|fonts\.gstatic\.com|w3\.org|schema\.org)",
+    re.I,
+)
+
+
 def extract_links(text):
     if not text:
         return []
-    urls = re.findall(r'https?://[^\s\)\]\'\"<>]+', text)
+    urls = re.findall(r'https?://[^\s\)\]\'\"<>]+', unescape(text))
     seen, unique = set(), []
     for url in urls:
+        url = url.rstrip(".,;:")
         if url not in seen:
             seen.add(url)
             unique.append(url)
     return unique
 
 
+def filter_useful_links(links):
+    """Keep only high-signal action/verification links for buttons (drop pixels, assets, noise)."""
+    useful, seen = [], set()
+    for url in links or []:
+        try:
+            parsed = urlparse(url)
+            host = (parsed.netloc or "").lower()
+            path = (parsed.path or "").lower()
+        except Exception:
+            continue
+        if not host:
+            continue
+        if _ASSET_EXT_RE.search(path) or _NOISE_URL_RE.search(url):
+            continue
+        norm = f"{host}{path}"
+        if norm in seen:
+            continue
+        seen.add(norm)
+        useful.append(url)
+    return useful
+
+
+def _link_label(url: str) -> str:
+    try:
+        host = urlparse(url).netloc.lower()
+        if host.startswith("www."):
+            host = host[4:]
+        return f"Open {host}"[:32] if host else "Open Link"
+    except Exception:
+        return "Open Link"
+
+
+def format_body_with_links(body: str) -> str:
+    """Escape HTML in email body while rendering URLs as clickable blue links."""
+    if not body:
+        return "(No body content)"
+    url_re = re.compile(r'(https?://[^\s\)\]\'\"<>]+)')
+    parts = []
+    last = 0
+    for m in url_re.finditer(body):
+        parts.append(esc(body[last:m.start()]))
+        raw_url = m.group(1)
+        trail = ""
+        while raw_url and raw_url[-1] in ".,;:!?":
+            trail = raw_url[-1] + trail
+            raw_url = raw_url[:-1]
+        safe_href = _escape(raw_url, quote=True)
+        parts.append(f'<a href="{safe_href}">{esc(raw_url)}</a>{esc(trail)}')
+        last = m.end()
+    parts.append(esc(body[last:]))
+    return "".join(parts)
+
+
 def build_link_buttons(links):
-    if not links:
+    filtered = filter_useful_links(links)
+    if not filtered:
         return None
     return InlineKeyboardMarkup(
-        [[B(f"Link {i}", url=url, icon="link", style=PRIMARY)] for i, url in enumerate(links[:10], 1)]
+        [[B(_link_label(url), url=url, icon="link", style=PRIMARY)] for url in filtered[:5]]
     )
+
+
+def build_message_keyboard(links, mid: int, email_id: str, include_nav: bool = True):
+    rows = []
+    for url in filter_useful_links(links)[:4]:
+        rows.append([B(_link_label(url), url=url, icon="link", style=PRIMARY)])
+    rows.append([
+        B("Save .txt", cb=f"txt:{mid}", icon="doc", style=PRIMARY),
+        B("Full HTML", cb=f"html:{mid}", icon="globe", style=PRIMARY),
+    ])
+    if include_nav:
+        rows.append([
+            B("Back to Inbox", cb=f"mail:{email_id}", icon="inbox", style=SUCCESS),
+            B("Delete", cb=f"del:{email_id}", icon="cross", style=DANGER),
+        ])
+    return InlineKeyboardMarkup(rows)
 
 
 def build_email_txt(from_addr, subject, received_at, body, links):
@@ -1959,46 +2066,58 @@ async def monitor_email(email, token, bot, chat_id, provider="mailtm", meta=None
                     from_addr = from_addr.get('address', 'Unknown')
                 received_at = content.get('created_at') or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-                raw_body = content.get('html') or content.get('text') or ''
+                raw_html = content.get('html') or ''
+                raw_body = raw_html or content.get('text') or ''
 
                 body  = clean_text(raw_body)
                 otp   = extract_otp(body) or extract_otp(subject)
                 links = extract_links(raw_body)
 
+                db_row_id = None
                 if email_id:
-                    db_save_message(email_id, msg_id, from_addr, subject, body, otp, links, received_at)
+                    db_save_message(email_id, msg_id, from_addr, subject, body, otp, links, received_at, raw_html)
+                    with get_db(track=False) as conn:
+                        r_id = conn.execute(
+                            "SELECT id FROM received_messages WHERE msg_id = ?", (msg_id,)
+                        ).fetchone()
+                        if r_id:
+                            db_row_id = r_id["id"]
 
-                caption = (
-                    f"🔐 <b>OTP Found:</b> <code>{otp}</code>\n\n📧 Full email attached below."
-                    if otp else
-                    f"📧 <b>New Email Received</b>\n\n👤 From: {md_escape(from_addr, 60)}\n📌 Subject: {md_escape(subject, 90)}\n\nFull email in the attached file."
+                header = (
+                    f"📨 <b>New Email Received</b>\n\n"
+                    f"📬 <b>To:</b> <code>{esc(email)}</code>\n"
+                    f"👤 <b>From:</b> {md_escape(from_addr, 70)}\n"
+                    f"📌 <b>Subject:</b> {md_escape(subject, 100)}\n"
+                    f"🕒 <b>Time:</b> {esc(received_at)}\n"
+                )
+                if otp:
+                    header += f"🔐 <b>OTP Code:</b> <code>{esc(otp)}</code>\n"
+                header += "\n──────────────\n"
+
+                formatted_body = format_body_with_links(body)
+                reply_markup = (
+                    build_message_keyboard(links, db_row_id, email_id, include_nav=True)
+                    if db_row_id else build_link_buttons(links)
                 )
 
-                txt_content  = build_email_txt(from_addr, subject, received_at, body, links)
-                safe_subject = re.sub(r'[^\w\-]', '_', subject)[:40]
-                filename     = f"email_{safe_subject}_{msg_id[:8]}.txt"
-                tmp_path     = os.path.join(tempfile.gettempdir(), filename)
-
-                with open(tmp_path, 'w', encoding='utf-8') as f:
-                    f.write(txt_content)
-
-                reply_markup = build_link_buttons(links)
-                try:
-                    with open(tmp_path, 'rb') as f:
-                        await bot.send_document(
-                            chat_id=chat_id, document=f, filename=filename,
-                            caption=caption, parse_mode='HTML', reply_markup=reply_markup
+                full_msg = header + formatted_body
+                if len(full_msg) <= 3900:
+                    await bot.send_message(
+                        chat_id=chat_id, text=full_msg,
+                        parse_mode='HTML', reply_markup=reply_markup
+                    )
+                else:
+                    await bot.send_message(chat_id=chat_id, text=header.rstrip(), parse_mode='HTML')
+                    plain_chunks = [body[i:i + 3400] for i in range(0, len(body), 3400)]
+                    for idx, ch in enumerate(plain_chunks):
+                        is_last = idx == len(plain_chunks) - 1
+                        prefix = f"<b>Part {idx + 1}/{len(plain_chunks)}</b>\n" if len(plain_chunks) > 1 else ""
+                        await bot.send_message(
+                            chat_id=chat_id,
+                            text=prefix + format_body_with_links(ch),
+                            parse_mode='HTML',
+                            reply_markup=reply_markup if is_last else None,
                         )
-                except Exception:
-                    with open(tmp_path, 'rb') as f:
-                        await bot.send_document(
-                            chat_id=chat_id, document=f, filename=filename,
-                            caption=caption, reply_markup=reply_markup
-                        )
-                try:
-                    os.remove(tmp_path)
-                except Exception:
-                    pass
 
             await asyncio.sleep(12)
 
@@ -2029,98 +2148,73 @@ PENDING_BROADCAST = {}
 PENDING_DOMAIN = {}   # user_id -> domain chosen in the create flow
 
 ASK_TEXT = {
-    "delete":  ("🗑 <b>Delete Email</b>\n\nSend the <b>email ID</b> you want to delete.\n"
-                "Example: <code>a1b2c3d4</code>\n\nTip: /list se IDs dekh sakte hain."),
-    "history": ("📜 <b>Email History</b>\n\nSend the <b>email ID</b> whose messages you want to see.\n"
-                "Example: <code>a1b2c3d4</code>"),
-    "custom":  ("✏️ <b>Custom Email</b>\n\nApna username bhejein — bot domain add kar dega.\n"
-                "Example: <code>ubaidullah</code> → random domain\n"
-                "Ya poora address: <code>my.name@bwmyga.com</code>\n\n"
-                "Rules: sirf a-z, 0-9, dot, dash, underscore — 3–24 characters.\n"
-                "/domain se saare 25+ domains dekh sakte hain."),
-    "allow":   ("✅ <b>Allow User</b>\n\nSend the <b>Telegram user ID</b> to grant access.\n"
-                "Example: <code>123456789</code>"),
-    "revoke":  ("⛔ <b>Revoke User</b>\n\nSend the <b>Telegram user ID</b> to remove access.\n"
-                "Example: <code>123456789</code>"),
-
-    "broadcast": "📢 <b>Broadcast</b>\n\nAb jo message bhejenge wo saare users ko jayega.\nHTML allowed hai. Cancel: /cancel",
-    "ban":       "🚫 <b>Ban User</b>\n\nTelegram user ID bhejein.",
-    "unban":     "✅ <b>Unban User</b>\n\nTelegram user ID bhejein.",
-    "addchannel": "🔗 <b>Add Force-Join Channel</b>\n\nChannel ka <code>@username</code> ya <code>-100...</code> ID bhejein.\n<i>Bot us channel me admin hona chahiye.</i>",
+    "delete":     ("🗑 <b>Delete Mailbox</b>\n\nSend the <b>Mailbox ID</b> you want to delete.\n"
+                   "Example: <code>a1b2c3d4</code>\n\nTip: Use /list to view your active IDs."),
+    "history":    ("📜 <b>Mailbox History</b>\n\nSend the <b>Mailbox ID</b> whose messages you want to view.\n"
+                   "Example: <code>a1b2c3d4</code>"),
+    "custom":     ("✏️ <b>Custom Email</b>\n\nSend your desired username — a domain will be assigned automatically.\n"
+                   "Example: <code>alexsmith</code>\n"
+                   "Or send a full address: <code>alexsmith@bwmyga.com</code>\n\n"
+                   "Rules: 3–24 characters (a–z, 0–9, dot, dash, underscore).\n"
+                   "Use /domain to view all available domains."),
+    "allow":      ("✅ <b>Allow User</b>\n\nSend the <b>Telegram User ID</b> to grant access.\n"
+                   "Example: <code>123456789</code>"),
+    "revoke":     ("⛔ <b>Revoke User</b>\n\nSend the <b>Telegram User ID</b> to remove access.\n"
+                   "Example: <code>123456789</code>"),
+    "broadcast":  ("📢 <b>Broadcast</b>\n\nSend the message you want to deliver to all users.\n"
+                   "HTML formatting and media are supported."),
+    "ban":        "🚫 <b>Ban User</b>\n\nSend the Telegram User ID to ban.",
+    "unban":      "✅ <b>Unban User</b>\n\nSend the Telegram User ID to unban.",
+    "addchannel": ("🔗 <b>Add Force-Join Channel</b>\n\nSend the channel <code>@username</code> or <code>-100...</code> ID.\n"
+                   "<i>Make sure the bot is an admin in that channel first.</i>"),
 }
 
 
 def build_main_keyboard(user_id: int) -> InlineKeyboardMarkup:
-    """Main menu — every command as an inline button."""
+    """Focused inline menu with prominent actions only (secondary commands live in the left Menu)."""
     rows = [
-        [B("Create Email", cb="cmd:create", icon="rocket", style=SUCCESS),
-         B("Custom Email", cb="ask:custom", icon="gear", style=PRIMARY)],
-        [B("My Emails", cb="cmd:list", icon="mail", style=PRIMARY),
-         B("Domain", cb="cmd:domain", icon="globe", style=PRIMARY)],
-        [B("Delete Email", cb="ask:delete", icon="cross", style=DANGER),
-         B("Delete All", cb="cmd:delall", icon="fire", style=DANGER)],
-        [B("History", cb="ask:history", icon="doc", style=PRIMARY),
-         B("Stats", cb="cmd:stats", icon="stats", style=PRIMARY)],
+        [B("Generate Email", cb="cmd:create", icon="rocket", style=SUCCESS),
+         B("Inbox", cb="cmd:inboxcheck", icon="inbox", style=PRIMARY)],
+        [B("Custom Email", cb="ask:custom", icon="gear", style=PRIMARY),
+         B("My Mailboxes", cb="cmd:list", icon="mail", style=PRIMARY)],
+        [B("My Stats", cb="cmd:stats", icon="stats", style=PRIMARY),
+         B("Help", cb="cmd:help", icon="info", style=PRIMARY)],
     ]
-
     if is_admin(user_id):
-        rows += [
-            [B("Broadcast", cb="ask:broadcast", icon="satellite", style=SUCCESS),
-             B("Ban User", cb="ask:ban", icon="cross", style=DANGER)],
-            [B("Unban User", cb="ask:unban", icon="check", style=SUCCESS),
-             B("Banned List", cb="cmd:banned", icon="shield", style=DANGER)],
-            [B("Add Channel", cb="ask:addchannel", icon="link", style=SUCCESS),
-             B("Channels", cb="cmd:channels", icon="globe", style=PRIMARY)],
-            [B("Allowed Users", cb="cmd:allowed", icon="users", style=PRIMARY),
-             B("Logs", cb="cmd:logs", icon="clipboard", style=PRIMARY)],
-            [B("Allow User", cb="ask:allow", icon="check", style=SUCCESS),
-             B("Revoke User", cb="ask:revoke", icon="lock", style=DANGER)],
-            [B("Admins", cb="cmd:admins", icon="crown", style=SUCCESS)],
-        ]
-
-    rows.append([B("Refresh Menu", cb="home", icon="refresh", style=PRIMARY)])
+        rows.append([B("Admin Panel", cb="cmd:adminpanel", icon="crown", style=DANGER)])
     return InlineKeyboardMarkup(rows)
 
 
 # ─────────────────────────────────────────────────────────────
-#  REPLY KEYBOARD (neeche wala asli keyboard)
-#  Har option ek permanent keyboard button — inline line-buttons
-#  ki zaroorat nahi.
+#  REPLY KEYBOARD (prominent everyday commands below chat)
 # ─────────────────────────────────────────────────────────────
 def build_reply_keyboard(user_id: int):
-    """Persistent bottom keyboard - colorful + premium emoji on every key."""
+    """Accessible bottom keyboard with prominent actions."""
     rows = [
-        [R("Create Email",   "rocket",   SUCCESS), R("Custom Email", "gear",    PRIMARY)],
-        [R("My Emails",      "inbox",    PRIMARY), R("Domains",      "globe",   PRIMARY)],
-        [R("Delete Email",   "cross",    DANGER),  R("Delete All",   "fire",    DANGER)],
-        [R("History",        "doc",      PRIMARY), R("Stats",        "stats",   PRIMARY)],
-        [R("Inbox Check",    "mail",     PRIMARY), R("Copy ID",      "id",      PRIMARY)],
-        [R("Help",           "info",     PRIMARY), R("Ping",         "bolt",    SUCCESS)],
-        [R("My Info",        "user",     PRIMARY), R("About",        "robot",   PRIMARY)],
-        [R("Refresh Menu",   "refresh",  SUCCESS), R("Close Menu",   "cross",   DANGER)],
+        [R("Generate Email", "rocket", SUCCESS), R("Inbox",        "inbox", PRIMARY)],
+        [R("Custom Email",   "gear",   PRIMARY), R("My Mailboxes", "mail",  PRIMARY)],
+        [R("My Stats",       "stats",  PRIMARY), R("Help",         "info",  PRIMARY)],
     ]
     if is_admin(user_id):
-        rows += [
-            [R("Broadcast",     "satellite", SUCCESS), R("Ban User",      "cross",   DANGER)],
-            [R("Unban User",    "check",     SUCCESS), R("Banned List",   "shield",  DANGER)],
-            [R("Add Channel",   "link",      SUCCESS), R("Channels",      "globe",   PRIMARY)],
-            [R("Allowed Users", "users",     PRIMARY), R("Logs",          "clipboard", PRIMARY)],
-            [R("Allow User",    "check",     SUCCESS), R("Revoke User",   "lock",    DANGER)],
-            [R("Admins",        "crown",     SUCCESS), R("Admin Panel",   "shield",  DANGER)],
-        ]
+        rows.append([R("Admin Panel", "crown", DANGER)])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True,
                                is_persistent=True, selective=False)
 
 
 # label -> ("cmd" | "ask" | "home", value)
 KEYBOARD_ACTIONS = {
+    "Generate Email": ("cmd", "create"),
     "Create Email":   ("cmd", "create"),
     "Custom Email":   ("ask", "custom"),
+    "Inbox":          ("cmd", "inboxcheck"),
+    "Inbox Check":    ("cmd", "inboxcheck"),
+    "My Mailboxes":   ("cmd", "list"),
     "My Emails":      ("cmd", "list"),
     "Domains":        ("cmd", "domain"),
     "Delete Email":   ("ask", "delete"),
     "Delete All":     ("cmd", "delall"),
     "History":        ("ask", "history"),
+    "My Stats":       ("cmd", "stats"),
     "Stats":          ("cmd", "stats"),
     "Broadcast":      ("ask", "broadcast"),
     "Ban User":       ("ask", "ban"),
@@ -2134,7 +2228,6 @@ KEYBOARD_ACTIONS = {
     "Revoke User":    ("ask", "revoke"),
     "Admins":         ("cmd", "admins"),
     "Admin Panel":    ("cmd", "adminpanel"),
-    "Inbox Check":    ("cmd", "inboxcheck"),
     "Copy ID":        ("cmd", "copyid"),
     "Help":           ("cmd", "help"),
     "Ping":           ("cmd", "ping"),
@@ -2210,68 +2303,37 @@ def _te(eid: str, uni: str) -> str:
 
 
 def menu_text(user_id: int) -> str:
-    """Exact blockquote design requested by the owner."""
-    LT = chr(38) + "lt;"
-    GT = chr(38) + "gt;"
-    q = _te
-    D = "\u2500" * 18
-    p = []
-
-    # ---------- blockquote 1 : title ----------
-    p.append("<blockquote>")
-    p.append("<b>" + q("5249448542593883237", "\U0001F604") + "</b>")
-    p.append("<b> TEMP MAIL BOT </b>")
-    p.append("<b>" + q("6082329652901187712", "\U0001F310") + "</b>")
-    p.append("<b>\n</b>")
-    p.append("<b>" + q("5355051922862653659", "\U0001F916") + "</b>")
-    p.append("<b><i>Premium temp inbox \u2014 instant OTPs</i> </b>")
-    p.append("<b>" + q("5316847419965579451", "\U0001F60E") + "</b>")
-    p.append("<b>\n" + D + "</b>")
-    p.append("</blockquote>")
-    p.append("<b>\n</b>")
-
-    # ---------- blockquote 2 : email commands ----------
-    p.append("<blockquote>")
-    p.append("<b>" + q("6215361789538866270", "\U0001F4EC") + "</b>")
-    p.append("<b> Email Commands\n</b>")
-
-    rows = [
-        ("6129639980387015660", "\U0001F680", "/create",  " \u2014 Random temp email"),
-        ("5828049232287767432", "\u2699\ufe0f", "/create", " " + LT + "name" + GT + " \u2014 Custom email (e.g. /create ubaid)"),
-        ("6269490656779965144", "\U0001F310", "/domain",  " \u2014 Kaunsa domain available hai"),
-        ("5953835475629251780", "\U0001F4E5", "/list",    " \u2014 Saare active emails"),
-        ("6271611232457855630", "\u274C",     "/delete",  " " + LT + "id" + GT + " \u2014 Ek email delete karein"),
-        ("5289722755871162900", "\U0001F525", "/delall",  " \u2014 Saare emails delete karein"),
-        ("5251276970301335582", "\U0001F4C4", "/history", " " + LT + "id" + GT + " \u2014 Stored messages dekhein"),
-        ("6239930832128056797", "\U0001F4CA", "/stats",   " \u2014 Usage statistics"),
+    """Clean, refined start/menu card with clickable commands and minimal emojis."""
+    lines = [
+        "📧 <b>TEMP MAIL BOT</b>",
+        "<i>Disposable inboxes with instant OTP &amp; link detection.</i>",
+        "──────────────────",
+        "",
+        "⚡ <b>Quick Commands</b>",
+        "• /create — Generate a temp email",
+        "• /inbox — Check your latest inbox",
+        "• /list — View your active mailboxes",
+        "• /domain — Browse available domains",
+        "• /history — View saved messages",
+        "• /delete — Delete a mailbox",
+        "• /delall — Delete all your mailboxes",
+        "• /stats — View usage statistics",
+        "• /help — Full command guide",
     ]
-    for eid, uni, cmd, rest in rows:
-        p.append("<b>" + q(eid, uni) + "</b><b> </b><b>" + cmd + "</b><b>" + rest + "\n</b>")
-
-    p.append("<b>" + D + "</b>")
-    p.append("</blockquote>")
-
-    # ---------- admin block ----------
     if is_admin(user_id):
-        p.append("<b>\n</b>")
-        p.append("<blockquote>")
-        p.append("<b>" + q("6010403703905850569", "\U0001F451") + "</b>")
-        p.append("<b> Admin Commands\n</b>")
-        arows = [
-            ("6269530591385882451", "\u2705",     "/allow",   " " + LT + "user_id" + GT + " \u2014 User ko access dein"),
-            ("5296369303661067030", "\U0001F512", "/revoke",  " " + LT + "user_id" + GT + " \u2014 Access hataayein"),
-            ("5453957997418004470", "\U0001F465", "/allowed", " \u2014 Allowed users ki list"),
-            ("5203910550542631009", "\U0001F4CB", "/logs",    " \u2014 Bot use karne wale users"),
-            ("6010403703905850569", "\U0001F451", "/admins",  " \u2014 Hardcoded admins"),
+        lines += [
+            "",
+            "👑 <b>Admin Controls</b>",
+            "• /admin — Open Admin Panel",
+            "• /broadcast • /ban • /unban • /banned",
+            "• /allow • /revoke • /allowed • /logs",
+            "• /addchannel • /channels • /dbinfo • /backup",
         ]
-        for eid, uni, cmd, rest in arows:
-            p.append("<b>" + q(eid, uni) + "</b><b> </b><b>" + cmd + "</b><b>" + rest + "\n</b>")
-        p.append("<b>" + D + "</b>")
-        p.append("</blockquote>")
-
-    # ---------- footer ----------
-    p.append("<b>\n" + q("6285088169817805553", "\u2728") + " <i>Ya neeche buttons se chalaayein</i></b>")
-    return "".join(p)
+    lines += [
+        "",
+        "💡 <i>Tap any command above, use the bottom keyboard, or open the Menu button.</i>",
+    ]
+    return "\n".join(lines)
 
 
 def back_keyboard() -> InlineKeyboardMarkup:
@@ -2300,69 +2362,64 @@ def db_get_message_by_id(mid):
 
 
 def email_card_text(email_id, data):
-    """ONE rich menu per inbox: stats table + message list (no message spam)."""
+    """Clean inbox overview with message summary."""
     rows = db_get_messages_for_email(email_id)
     total = len(rows)
     latest_otp = next((r["otp"] for r in rows if r["otp"]), None)
 
-    html = (hero("Email Inbox", "<code>" + esc(data.get("email", "\u2014"))
-                     + "</code>", "mail")
-            + kv_table([
-                ("ID", "<code>" + str(email_id) + "</code>"),
-                ("Created", esc(str(data.get("created", "\u2014"))[:16])),
-                ("Messages", str(total)),
-                ("Latest OTP", "<code>" + latest_otp + "</code>" if latest_otp
-                 else "<i>abhi tak koi OTP nahi</i>"),
-            ], ("Field", "Value")))
-
+    lines = [
+        "📥 <b>Mailbox Inbox</b>",
+        f"📧 <code>{esc(data.get('email', '—'))}</code>",
+        "──────────────────",
+        f"🆔 <b>ID:</b> <code>{esc(email_id)}</code>",
+        f"🕒 <b>Created:</b> {esc(str(data.get('created', '—'))[:16])}",
+        f"📨 <b>Messages:</b> {total}",
+        f"🔐 <b>Latest OTP:</b> <code>{esc(latest_otp)}</code>" if latest_otp else "🔐 <b>Latest OTP:</b> <i>None yet</i>",
+    ]
     if rows:
-        mrows = []
+        lines.append("")
+        lines.append("<b>Recent Messages:</b>")
         for i, r in enumerate(rows[:8], 1):
             subj = r["subject"] or "No Subject"
-            if len(subj) > 34:
-                subj = subj[:33] + "\u2026"
-            frm = r["from_addr"] or "Unknown"
-            if len(frm) > 22:
-                frm = frm[:21] + "\u2026"
-            mrows.append((str(i), esc(frm), esc(subj),
-                          "<code>" + r["otp"] + "</code>" if r["otp"] else "\u2014"))
-        html += sec("Recent Messages", "chat")
-        html += grid_table(["#", "From", "Subject", "OTP"], mrows)
+            if len(subj) > 42:
+                subj = subj[:41] + "…"
+            otp_tag = f" [OTP: <code>{esc(r['otp'])}</code>]" if r["otp"] else ""
+            lines.append(f"{i}. <b>{esc(subj)}</b>{otp_tag}")
         if total > 8:
-            html += note("Sirf 8 latest dikhaye ja rahe hain \u2014 total <b>"
-                             + str(total) + "</b>.")
+            lines.append(f"<i>Showing latest 8 of {total} messages.</i>")
     else:
-        html += note("Abhi koi email nahi aayi. Address kisi site par use karein.")
+        lines.append("")
+        lines.append("📭 <i>No emails received yet. Use this address on any site and tap Refresh.</i>")
 
-    return html
+    return "\n".join(lines)
 
 
 def email_card_keyboard(email_id):
     rows = db_get_messages_for_email(email_id)
     kb = []
     for i, r in enumerate(rows[:5], 1):
-        label = f"{i} \u00b7 {r['subject'] or 'No Subject'}"
-        if len(label) > 58:
-            label = label[:57] + "\u2026"
+        label = f"{i}. {r['subject'] or 'No Subject'}"
+        if len(label) > 46:
+            label = label[:45] + "…"
         kb.append([B(label, cb=f"msg:{r['id']}", icon="mail", style=PRIMARY)])
 
     kb.append([
-        B("Refresh", cb=f"mail:{email_id}", icon="refresh", style=PRIMARY),
-        B("Live OTP", cb=f"otp:{email_id}", icon="bolt", style=SUCCESS),
+        B("Refresh", cb=f"mail:{email_id}", icon="refresh", style=SUCCESS),
+        B("Live OTP", cb=f"otp:{email_id}", icon="bolt", style=PRIMARY),
     ])
     kb.append([
         B("Delete", cb=f"del:{email_id}", icon="cross", style=DANGER),
-        B("My Emails", cb="cmd:list", icon="inbox", style=PRIMARY),
+        B("My Mailboxes", cb="cmd:list", icon="inbox", style=PRIMARY),
     ])
     return InlineKeyboardMarkup(kb)
 
 
 async def show_email_card(chat_id, email_id, bot, edit_message_id=None):
     data = temp_emails.get(email_id)
-    if not data:
+    if not data or not _owns_email(chat_id, email_id):
         await bot.send_message(
             chat_id=chat_id,
-            text="❌ Ye email delete ho chuki hai ya exist nahi karti.",
+            text="❌ Mailbox not found or access denied.",
             parse_mode='HTML', reply_markup=back_keyboard(),
         )
         return
@@ -2404,8 +2461,8 @@ def _live_otp_lookup(mailbox, limit=8):
 
 async def show_live_otp(chat_id, email_id, bot, edit_message_id=None):
     data = temp_emails.get(email_id)
-    if not data:
-        await bot.send_message(chat_id=chat_id, text="❌ Email not found.", parse_mode='HTML', reply_markup=back_keyboard())
+    if not data or not _owns_email(chat_id, email_id):
+        await bot.send_message(chat_id=chat_id, text="❌ Mailbox not found.", parse_mode='HTML', reply_markup=back_keyboard())
         return
 
     otp, subject, frm, when = await asyncio.to_thread(
@@ -2416,24 +2473,24 @@ async def show_live_otp(chat_id, email_id, bot, edit_message_id=None):
     if otp:
         text = (
             f"🔑 <b>Latest OTP</b>\n\n"
-            f"📧 <code>{data['email']}</code>\n"
-            f"🔐 <code>{otp}</code>\n\n"
+            f"📧 <code>{esc(data['email'])}</code>\n"
+            f"🔐 <code>{esc(otp)}</code>\n\n"
             f"📌 {md_escape(subject, 60)}\n"
             f"👤 {md_escape(frm, 40)}\n"
-            f"🕒 {when}"
+            f"🕒 {esc(when)}"
         )
     else:
         text = (
             f"🔑 <b>Latest OTP</b>\n\n"
-            f"📧 <code>{data['email']}</code>\n\n"
-            f"<i>Abhi koi OTP nahi mila.</i>\n"
-            f"Inbox check kiya — koi mail me 6-digit code nahi tha."
+            f"📧 <code>{esc(data['email'])}</code>\n\n"
+            f"<i>No OTP found yet.</i>\n"
+            f"Checked the inbox — no 6-digit verification code was detected."
         )
 
     kb = InlineKeyboardMarkup([
         [B("Check Again", cb=f"otp:{email_id}", icon="refresh", style=PRIMARY)],
         [B("Open Inbox", cb=f"mail:{email_id}", icon="mail", style=SUCCESS)],
-        [B("All Emails", cb="cmd:list", icon="inbox", style=PRIMARY)],
+        [B("My Mailboxes", cb="cmd:list", icon="inbox", style=PRIMARY)],
     ])
 
     if edit_message_id:
@@ -2450,8 +2507,8 @@ async def show_live_otp(chat_id, email_id, bot, edit_message_id=None):
 
 async def show_message(chat_id, mid, bot):
     row = db_get_message_by_id(mid)
-    if not row:
-        await bot.send_message(chat_id=chat_id, text="❌ Message not found.", parse_mode='HTML', reply_markup=back_keyboard())
+    if not row or not _owns_email(chat_id, row["email_id"]):
+        await bot.send_message(chat_id=chat_id, text="❌ Message not found or access denied.", parse_mode='HTML', reply_markup=back_keyboard())
         return
 
     try:
@@ -2459,38 +2516,35 @@ async def show_message(chat_id, mid, bot):
     except Exception:
         links = []
 
-    body = row["body"] or "(No body content)"
-    body = esc(body)          # escape < > & so the HTML never breaks
+    raw_body = row["body"] or "(No body content)"
+    formatted_body = format_body_with_links(raw_body)
 
     header = (
         f"📩 <b>Message</b>\n\n"
-        f"👤 From: {md_escape(row['from_addr'], 60)}\n"
-        f"📌 Subject: {md_escape(row['subject'], 80)}\n"
-        f"🕒 {row['received_at']}\n"
+        f"👤 <b>From:</b> {md_escape(row['from_addr'], 60)}\n"
+        f"📌 <b>Subject:</b> {md_escape(row['subject'], 80)}\n"
+        f"🕒 <b>Time:</b> {esc(row['received_at'])}\n"
     )
     if row["otp"]:
-        header += f"🔑 OTP: <code>{row['otp']}</code>\n"
+        header += f"🔑 <b>OTP:</b> <code>{esc(row['otp'])}</code>\n"
     header += "\n──────────────\n"
 
-    kb_rows = [[B(f"Link {i}", url=u, icon="link", style=PRIMARY)] for i, u in enumerate(links[:8], 1)]
-    kb_rows.append([B("Back to Inbox", cb=f"mail:{row['email_id']}", icon="wave", style=PRIMARY)])
-    kb_rows.append([B("All Emails", cb="cmd:list", icon="inbox", style=PRIMARY)])
-    kb = InlineKeyboardMarkup(kb_rows)
+    kb = build_message_keyboard(links, mid, row["email_id"], include_nav=True)
 
     LIMIT = 3900
-    full = header + body
+    full = header + formatted_body
     if len(full) <= LIMIT:
         await bot.send_message(chat_id=chat_id, text=full, parse_mode='HTML', reply_markup=kb)
         return
 
-    # Long mail: header first, then the (already escaped) body in safe chunks
     await bot.send_message(chat_id=chat_id, text=header.rstrip(), parse_mode='HTML')
-    chunks = [body[i:i + LIMIT] for i in range(0, len(body), LIMIT)]
+    chunks = [raw_body[i:i + 3400] for i in range(0, len(raw_body), 3400)]
     for idx, chunk in enumerate(chunks):
         last = idx == len(chunks) - 1
+        prefix = f"<b>Part {idx + 1}/{len(chunks)}</b>\n" if len(chunks) > 1 else ""
         await bot.send_message(
             chat_id=chat_id,
-            text=(f"<b>Part {idx + 1}/{len(chunks)}</b>\n" if len(chunks) > 1 else "") + chunk,
+            text=prefix + format_body_with_links(chunk),
             parse_mode='HTML',
             reply_markup=kb if last else None,
         )
@@ -2531,33 +2585,8 @@ def _plain_len(html_text: str) -> int:
 
 
 def banner_caption(user_id: int) -> str:
-    """Compact premium menu that fits inside a video caption (<=1024 chars)."""
-    q = _te
-    D = "\u2500" * 14
-    p = ["<blockquote>"]
-    p.append("<b>" + q("5249448542593883237", "\U0001F604") + " TEMP MAIL BOT "
-             + q("6082329652901187712", "\U0001F310") + "</b>\n")
-    p.append("<b><i>Premium temp inbox \u2014 instant OTPs</i></b>\n")
-    p.append("<b>" + D + "</b></blockquote>\n")
-
-    p.append("<blockquote>")
-    rows = [
-        ("6129639980387015660", "\U0001F680", "<b>/create</b> \u2014 naya temp email"),
-        ("5828049232287767432", "\u2699\ufe0f", "<b>/create name</b> \u2014 custom email"),
-        ("6269490656779965144", "\U0001F310", "<b>/domain</b> \u2014 available domains"),
-        ("5953835475629251780", "\U0001F4E5", "<b>/list</b> \u2014 active emails"),
-        ("5251276970301335582", "\U0001F4C4", "<b>/history id</b> \u2014 inbox messages"),
-        ("6239930832128056797", "\U0001F4CA", "<b>/stats</b> \u2014 usage stats"),
-    ]
-    for eid, uni, line in rows:
-        p.append("<b>" + q(eid, uni) + " " + line + "</b>\n")
-    if is_admin(user_id):
-        p.append("<b>" + q("6010403703905850569", "\U0001F451")
-                 + " <b>Admin:</b> /broadcast /ban /unban /addchannel</b>\n")
-    p.append("</blockquote>\n")
-    p.append("<b>" + q("6285088169817805553", "\u2728")
-             + " <i>Neeche ke buttons se sab kuch chalega</i></b>")
-    return "".join(p)
+    """Clean, refined menu text (<=1024 chars) with clickable commands."""
+    return menu_text(user_id)
 
 
 _BANNER_ICONS = [
@@ -2598,48 +2627,8 @@ def _banner_buttons(user_id: int) -> str:
 
 
 def banner_html(user_id: int) -> str:
-    """RICH banner: h1 hero + table + collapsible admin block + video."""
-    q = _te
-    parts = []
-    parts.append('<video src="tg://video?id=v1"/>')
-    parts.append("<h1>" + q("5249448542593883237", "\U0001F604")
-                 + " TEMP MAIL BOT " + q("6082329652901187712", "\U0001F310")
-                 + "</h1>")
-    parts.append("<blockquote>" + q("5355051922862653659", "\U0001F916")
-                 + " <i>Premium temp inbox \u2014 instant OTPs</i> "
-                 + q("5316847419965579451", "\U0001F60E") + "</blockquote>")
-
-    parts.append("<h3>" + q("6215361789538866270", "\U0001F4EC")
-                 + " Email Commands</h3>")
-    rows = [
-        ("<code>/create</code>", "Random temp email"),
-        ("<code>/create name</code>", "Custom email"),
-        ("<code>/domain</code>", "Available domains"),
-        ("<code>/list</code>", "Saare active emails"),
-        ("<code>/delete id</code>", "Ek email delete"),
-        ("<code>/delall</code>", "Sab emails delete"),
-        ("<code>/history id</code>", "Stored messages"),
-        ("<code>/stats</code>", "Usage statistics"),
-    ]
-    parts.append(grid_table(["Command", "Kaam"], rows))
-
-    if is_admin(user_id):
-        arows = [("/broadcast", "Sab users ko message"), ("/ban id", "User ban karein"),
-                 ("/unban id", "Ban hataayein"), ("/banned", "Banned list"),
-                 ("/addchannel", "Force-join channel add"),
-                 ("/channels", "Channel list / remove"), ("/allow id", "Access dein"),
-                 ("/revoke id", "Access hataayein"), ("/allowed", "Allowed users"),
-                 ("/logs", "User activity logs")]
-        body = grid_table(
-            ["Command", "Kaam"],
-            [("<code>" + c + "</code>", d) for c, d in arows])
-        parts.append("<details><summary>" + q("6010403703905850569", "\U0001F451")
-                     + " <b>Admin Commands</b></summary>" + body + "</details>")
-
-    parts.append(_banner_buttons(user_id))
-    parts.append("<hr/><footer>" + q("6285088169817805553", "\u2728")
-                 + " <i>Neeche ke buttons se sab kuch chalega</i></footer>")
-    return "".join(parts)
+    """Clean, refined start/menu message with clickable commands."""
+    return menu_text(user_id)
 
 
 def admin_panel_html() -> str:
@@ -2963,10 +2952,13 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # 2) deep-link payload from the banner's own buttons -> run that action
+    # 2) deep-link payload -> run that action
     payload = " ".join(context.args).strip().lower() if context.args else ""
     if payload:
         if payload == "admin":
+            if not is_admin(user.id):
+                await update.message.reply_text(unauthorized_text(), parse_mode='HTML')
+                return
             await context.bot.send_message(
                 chat_id=user.id, text=admin_panel_html(), parse_mode='HTML',
                 reply_markup=build_reply_keyboard(user.id))
@@ -2981,11 +2973,19 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception as e:
                 print(f"payload {payload} error: {e}")
 
-    # 3) video banner + menu card (bottom keyboard attached to this message)
-    await send_banner(context.bot, user.id,
-                      caption=banner_html(user.id),
-                      reply_markup=build_main_keyboard(user.id),
-                      reply_keyboard=build_reply_keyboard(user.id))
+    # 3) clean start card with focused inline buttons + bottom keyboard
+    await context.bot.send_message(
+        chat_id=user.id,
+        text=menu_text(user.id),
+        parse_mode='HTML',
+        reply_markup=build_main_keyboard(user.id),
+    )
+    await context.bot.send_message(
+        chat_id=user.id,
+        text="⌨️ <i>Quick action keyboard enabled below.</i>",
+        parse_mode='HTML',
+        reply_markup=build_reply_keyboard(user.id),
+    )
 
 
 async def menu_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3151,18 +3151,70 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show_message(user.id, mid, context.bot)
         return
 
+    if data.startswith("txt:") or data.startswith("html:"):
+        kind, raw_mid = data.split(":", 1)
+        try:
+            mid = int(raw_mid)
+        except ValueError:
+            return
+        row = db_get_message_by_id(mid)
+        if not row or not _owns_email(user.id, row["email_id"]):
+            await context.bot.send_message(chat_id=user.id, text="❌ Message not found or access denied.", parse_mode='HTML')
+            return
+        try:
+            links = json.loads(row["links"]) if row["links"] else []
+        except Exception:
+            links = []
+        subject = row["subject"] or "No Subject"
+        from_addr = row["from_addr"] or "Unknown"
+        received_at = row["received_at"] or ""
+        safe_subject = re.sub(r'[^\w\-]', '_', subject)[:40] or "email"
+
+        if kind == "txt":
+            content_bytes = build_email_txt(
+                from_addr, subject, received_at, row["body"] or "", links
+            ).encode("utf-8")
+            filename = f"{safe_subject}_{mid}.txt"
+            cap = f"📄 <b>Text Export</b> — {md_escape(subject, 80)}"
+        else:
+            raw_html = ""
+            try:
+                raw_html = row["raw_html"] or ""
+            except Exception:
+                raw_html = ""
+            if not raw_html.strip():
+                escaped_body = esc(row["body"] or "(No body content)").replace("\n", "<br>\n")
+                raw_html = (
+                    f"<!doctype html><html><head><meta charset='utf-8'><title>{esc(subject)}</title></head>"
+                    f"<body style='font-family:sans-serif;max-width:720px;margin:24px auto;line-height:1.5'>"
+                    f"<h3>{esc(subject)}</h3><p><b>From:</b> {esc(from_addr)}<br><b>Date:</b> {esc(received_at)}</p><hr>"
+                    f"<div>{escaped_body}</div></body></html>"
+                )
+            content_bytes = raw_html.encode("utf-8")
+            filename = f"{safe_subject}_{mid}.html"
+            cap = f"🌐 <b>HTML Export</b> — {md_escape(subject, 80)}"
+
+        await context.bot.send_document(
+            chat_id=user.id,
+            document=content_bytes,
+            filename=filename,
+            caption=cap,
+            parse_mode='HTML',
+        )
+        return
+
     if data.startswith("del:"):
         eid = data.split(":", 1)[1]
         data_row = temp_emails.get(eid)
-        if not data_row:
-            await context.bot.send_message(chat_id=user.id, text="❌ Email not found.", parse_mode='HTML')
+        if not data_row or not _owns_email(user.id, eid):
+            await context.bot.send_message(chat_id=user.id, text="❌ Mailbox not found or access denied.", parse_mode='HTML')
             return
         await context.bot.send_message(
             chat_id=user.id,
-            text=f"🗑 <b>Delete this email?</b>\n\n📧 <code>{data_row['email']}</code>\n🆔 <code>{eid}</code>",
+            text=f"🗑 <b>Delete this mailbox?</b>\n\n📧 <code>{esc(data_row['email'])}</code>\n🆔 <code>{esc(eid)}</code>",
             parse_mode='HTML',
             reply_markup=InlineKeyboardMarkup([
-                [B("Yes, delete", cb=f"delyes:{eid}", icon="cross", style=DANGER),
+                [B("Yes, Delete", cb=f"delyes:{eid}", icon="cross", style=DANGER),
                  B("Cancel", cb=f"mail:{eid}", icon="wave", style=PRIMARY)],
             ]),
         )
@@ -3170,18 +3222,21 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data.startswith("delyes:"):
         eid = data.split(":", 1)[1]
+        if not _owns_email(user.id, eid):
+            await context.bot.send_message(chat_id=user.id, text="❌ Access denied.", parse_mode='HTML')
+            return
         if eid in temp_emails:
             del temp_emails[eid]
             db_delete_email(eid)
         try:
             await query.edit_message_text(
-                f"✅ Deleted <code>{eid}</code>", parse_mode='HTML',
+                f"✅ Deleted mailbox <code>{esc(eid)}</code>", parse_mode='HTML',
                 reply_markup=InlineKeyboardMarkup(
-                    [[B("All Emails", cb="cmd:list", icon="inbox", style=PRIMARY)]]
+                    [[B("My Mailboxes", cb="cmd:list", icon="inbox", style=PRIMARY)]]
                 ),
             )
         except Exception:
-            await context.bot.send_message(chat_id=user.id, text=f"✅ Deleted <code>{eid}</code>", parse_mode='HTML')
+            await context.bot.send_message(chat_id=user.id, text=f"✅ Deleted mailbox <code>{esc(eid)}</code>", parse_mode='HTML')
         return
 
     # ── Commands that need an argument ──
@@ -3459,33 +3514,50 @@ _DOM_ICONS = ["globe", "diamond", "rocket", "fire", "star", "bolt",
 _DOM_STYLES = [SUCCESS, PRIMARY, DANGER]
 
 
-# ── small utility commands (keyboard buttons) ───────────────────
+# ── small utility commands ─────────────────────────────────────
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     upsert_user(user.id, user.username, user.full_name)
-    rows = [("/create", "Random temp email"), ("/create name", "Custom email"),
-            ("/domain", "Domain list"), ("/list", "Active emails"),
-            ("/delete id", "Delete one"), ("/delall", "Delete all"),
-            ("/history id", "Stored messages"), ("/stats", "Statistics")]
-    html = (hero("Help", "Sab commands ek nazar me", "info")
-            + grid_table(["Command", "Kaam"], rows)
-            + note("Neeche ke keyboard se bhi sab kuch chalta hai \U0001F447"))
-    await update.message.reply_text(html, parse_mode='HTML')
+    lines = [
+        "ℹ️ <b>Help &amp; Command Guide</b>",
+        "──────────────────",
+        "• /create — Generate a random disposable email",
+        "• /create &lt;name&gt; — Create a custom email address",
+        "• /inbox — Check your latest inbox",
+        "• /list — View all your active mailboxes",
+        "• /domain — Browse available email domains",
+        "• /history &lt;id&gt; — View saved messages for a mailbox",
+        "• /delete &lt;id&gt; — Delete a specific mailbox",
+        "• /delall — Delete all your mailboxes",
+        "• /stats — View usage statistics",
+        "• /myinfo — View your profile and mailbox count",
+        "• /ping — Check bot response latency",
+        "",
+        "💡 <i>Use the left-side Menu button or the bottom keyboard for one-tap access.</i>",
+    ]
+    await update.message.reply_text("\n".join(lines), parse_mode='HTML')
 
 
 async def ping_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
     t0 = time.time()
-    msg = await update.message.reply_text("\u26A1 Pinging...", parse_mode='HTML')
+    msg = await update.message.reply_text("⚡ Pinging...", parse_mode='HTML')
     ms = int((time.time() - t0) * 1000)
-    html = (hero("Pong", "Bot bilkul zinda hai", "bolt")
-            + kv_table([("Latency", str(ms) + " ms"),
-                            ("Status", "Online"),
-                            ("Inboxes", str(len(temp_emails)))],
-                           ("Metric", "Value")))
+    visible_count = (
+        len(temp_emails)
+        if is_admin(user.id)
+        else sum(1 for d in temp_emails.values() if d.get("created_by") == user.id)
+    )
+    text = (
+        f"⚡ <b>Pong!</b>\n\n"
+        f"• <b>Latency:</b> {ms} ms\n"
+        f"• <b>Status:</b> Online\n"
+        f"• <b>Active Mailboxes:</b> {visible_count}"
+    )
     try:
-        await msg.edit_text(html, parse_mode='HTML')
+        await msg.edit_text(text, parse_mode='HTML')
     except Exception:
-        await update.message.reply_text(html, parse_mode='HTML')
+        await update.message.reply_text(text, parse_mode='HTML')
 
 
 async def myinfo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3493,51 +3565,85 @@ async def myinfo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     upsert_user(user.id, user.username, user.full_name)
     role = "Admin" if is_admin(user.id) else ("Allowed" if is_allowed(user.id) else "Blocked")
     mine = sum(1 for d in temp_emails.values() if d.get("created_by") == user.id)
-    uname = esc("@" + user.username) if user.username else "\u2014"
-    html = (hero("My Info", "Aapki profile", "user")
-            + kv_table([("Name", esc(user.full_name or "\u2014")),
-                            ("Username", uname),
-                            ("User ID", "<code>" + str(user.id) + "</code>"),
-                            ("Role", role),
-                            ("My Inboxes", str(mine))],
-                           ("Field", "Value")))
-    await update.message.reply_text(html, parse_mode='HTML')
+    uname = esc("@" + user.username) if user.username else "—"
+    text = (
+        f"👤 <b>My Profile</b>\n\n"
+        f"• <b>Name:</b> {esc(user.full_name or '—')}\n"
+        f"• <b>Username:</b> {uname}\n"
+        f"• <b>User ID:</b> <code>{user.id}</code>\n"
+        f"• <b>Role:</b> {role}\n"
+        f"• <b>My Mailboxes:</b> {mine}"
+    )
+    await update.message.reply_text(text, parse_mode='HTML')
 
 
 async def copy_id_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     upsert_user(user.id, user.username, user.full_name)
-    html = (hero("Your ID", "Copy karke kahin bhi use karein", "id")
-            + note("<code>" + str(user.id) + "</code>", "clipboard"))
-    await update.message.reply_text(html, parse_mode='HTML')
+    await update.message.reply_text(
+        f"🆔 <b>Your Telegram ID:</b> <code>{user.id}</code>",
+        parse_mode='HTML',
+    )
 
 
 async def about_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     upsert_user(user.id, user.username, user.full_name)
-    html = (hero("About", "Temp Mail Bot", "robot")
-            + kv_table([("Version", "3.0"),
-                            ("Providers", str(len(PROVIDERS))),
-                            ("Domains", str(len(_get_domains()))),
-                            ("Engine", "MTProto + Bot API")],
-                           ("Field", "Value"))
-            + note("Disposable inbox \u2014 OTP turant, koi signup nahi."))
-    await update.message.reply_text(html, parse_mode='HTML')
+    text = (
+        f"🤖 <b>Temp Mail Bot</b>\n\n"
+        f"• <b>Version:</b> 3.1\n"
+        f"• <b>Providers:</b> {len(PROVIDERS)}\n"
+        f"• <b>Domains:</b> {len(_get_domains())}\n"
+        f"• <b>Features:</b> Instant OTP detection, inline links, on-demand .txt &amp; HTML export"
+    )
+    await update.message.reply_text(text, parse_mode='HTML')
 
 
 async def inbox_check_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     upsert_user(user.id, user.username, user.full_name)
-    if not temp_emails:
-        await update.message.reply_text("\U0001F4ED Koi active inbox nahi. /create karein.",
-                                        parse_mode='HTML')
+
+    if not is_allowed(user.id):
+        await update.message.reply_text(unauthorized_text(), parse_mode='HTML')
         return
-    rows = []
-    for eid, d in list(temp_emails.items())[:15]:
-        rows.append((eid, "<code>" + esc(d.get("email", "\u2014")) + "</code>"))
-    html = (hero("Inbox Check", "Kaunsi inbox check karni hai?", "mail")
-            + grid_table(["ID", "Email"], rows))
-    await update.message.reply_text(html, parse_mode='HTML')
+
+    visible = (
+        list(temp_emails.items())
+        if is_admin(user.id)
+        else [(eid, d) for eid, d in temp_emails.items() if d.get("created_by") == user.id]
+    )
+
+    if not visible:
+        await update.message.reply_text(
+            "📭 <b>No active mailboxes found.</b>\n\nTap <b>Generate Email</b> or use /create to create one.",
+            parse_mode='HTML',
+            reply_markup=InlineKeyboardMarkup(
+                [[B("Generate Email", cb="cmd:create", icon="rocket", style=SUCCESS)]]
+            ),
+        )
+        return
+
+    if len(visible) == 1:
+        await show_email_card(user.id, visible[0][0], context.bot)
+        return
+
+    kb = []
+    title = "All Active Mailboxes" if is_admin(user.id) else "Your Mailboxes"
+    lines = [
+        f"📥 <b>{title}</b> ({len(visible)})",
+        "Select a mailbox below to open its inbox:",
+        "",
+    ]
+    for eid, d in visible[:20]:
+        addr = d.get("email", "—")
+        lines.append(f"• <code>{esc(addr)}</code> (ID: <code>{esc(eid)}</code>)")
+        kb.append([B(addr[:40], cb=f"mail:{eid}", icon="mail", style=PRIMARY)])
+
+    await update.message.reply_text(
+        "\n".join(lines),
+        parse_mode='HTML',
+        reply_markup=InlineKeyboardMarkup(kb),
+    )
 
 
 async def admin_panel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3600,11 +3706,9 @@ def build_domain_keyboard(page: int = 0):
 
 def domain_picker_text(page: int, pages: int, total: int) -> str:
     return (
-        hero("Apna Domain Chunein",
-                 "Total <b>" + str(total) + "</b> domains available", "globe")
-        + statline([("doc", "Page", str(page + 1) + "/" + str(pages)),
-                        ("sparkles", "Live domains", str(total))])
-        + note("Neeche se koi bhi domain tap karein \U0001F447", "info")
+        f"🌐 <b>Choose a Domain</b>\n"
+        f"Page <b>{page + 1}/{pages}</b> • <b>{total}</b> domains available\n\n"
+        f"<i>Tap a domain below to continue:</i>"
     )
 
 
@@ -3612,19 +3716,17 @@ def build_name_keyboard(domain: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [B("Random Name", cb=f"newrand:{domain}", icon="slot", style=SUCCESS),
          B("Custom Name", cb=f"newcustom:{domain}", icon="gear", style=PRIMARY)],
-        [B("Change Domain", cb="cmd:create", icon="globe", style=PRIMARY)],
-        [B("Back to Menu", cb="home", icon="cross", style=DANGER)],
+        [B("Change Domain", cb="cmd:create", icon="globe", style=PRIMARY),
+         B("Home", cb="home", icon="cross", style=DANGER)],
     ])
 
 
 def name_picker_text(domain: str) -> str:
     return (
-        hero("Domain Selected", "<code>@" + esc(domain) + "</code>", "star")
-        + sec("Naam kaise banayein?", "gear")
-        + kv_table([("\U0001F3B0 Random Name", "bot khud achha naam chunega"),
-                        ("\u2699\ufe0f Custom Name", "aap apna naam likhein")],
-                       ("Option", "Matlab"))
-        + note("Neeche se option chunein \U0001F447", "info")
+        f"⭐ <b>Domain Selected:</b> <code>@{esc(domain)}</code>\n\n"
+        f"• <b>Random Name</b> — Generate a random address automatically\n"
+        f"• <b>Custom Name</b> — Enter your own username\n\n"
+        f"<i>Choose an option below:</i>"
     )
 
 
@@ -3737,33 +3839,29 @@ async def list_emails(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if not mine:
         await update.message.reply_text(
-            hero("My Emails", "Abhi koi inbox nahi", "inbox")
-            + note("Naya temp email banane ke liye neeche tap karein \U0001F447"),
+            "📭 <b>My Mailboxes</b>\n\nYou do not have any active mailboxes yet.\nTap below to generate one:",
             parse_mode='HTML',
             reply_markup=InlineKeyboardMarkup(
-                [[B("Create Email", cb="cmd:create", icon="rocket", style=SUCCESS)]]),
+                [[B("Generate Email", cb="cmd:create", icon="rocket", style=SUCCESS)]]),
         )
         return
 
     rows = []
+    lines = [f"📬 <b>My Mailboxes</b> ({len(mine)})", ""]
     for eid, d in mine[:20]:
-        addr = d.get("email", "\u2014")
-        label = addr if len(addr) <= 40 else addr[:39] + "\u2026"
+        addr = d.get("email", "—")
+        lines.append(f"• <code>{esc(addr)}</code> — ID: <code>{esc(eid)}</code>")
+        label = addr if len(addr) <= 40 else addr[:39] + "…"
         rows.append([B(label, cb=f"mail:{eid}", icon="mail", style=PRIMARY)])
 
     rows.append([B("Refresh", cb="cmd:list", icon="refresh", style=PRIMARY),
-                 B("Create New", cb="cmd:create", icon="rocket", style=SUCCESS)])
+                 B("Generate New", cb="cmd:create", icon="rocket", style=SUCCESS)])
     if is_admin(user.id):
-        rows.append([B("All Users Emails", cb="allmail", icon="users", style=DANGER)])
+        rows.append([B("All Users Mailboxes", cb="allmail", icon="users", style=DANGER)])
 
-    table = grid_table(
-        ["ID", "Email"],
-        [(eid, "<code>" + esc(d.get("email", "\u2014")) + "</code>")
-         for eid, d in mine[:20]])
-    html = (hero("My Emails", "Aapki <b>" + str(len(mine)) + "</b> inbox(es)", "inbox")
-            + table
-            + note("Neeche se koi bhi email chunein \U0001F447"))
-    await update.message.reply_text(html, parse_mode='HTML',
+    lines.append("")
+    lines.append("<i>Select a mailbox below to open its inbox:</i>")
+    await update.message.reply_text("\n".join(lines), parse_mode='HTML',
                                     reply_markup=InlineKeyboardMarkup(rows))
 
 
@@ -3804,12 +3902,12 @@ async def delete_email(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     email_id = context.args[0]
-    if email_id in temp_emails:
+    if email_id in temp_emails and _owns_email(user.id, email_id):
         del temp_emails[email_id]
         db_delete_email(email_id)
-        await update.message.reply_text(f"✅ Deleted <code>{email_id}</code>", parse_mode='HTML')
+        await update.message.reply_text(f"✅ Deleted mailbox <code>{esc(email_id)}</code>", parse_mode='HTML')
     else:
-        await update.message.reply_text("❌ Ye email ID nahi mili.", parse_mode='HTML')
+        await update.message.reply_text("❌ Mailbox ID not found or access denied.", parse_mode='HTML')
 
 
 # ── /delall ───────────────────────────────────────────────────
@@ -3821,9 +3919,16 @@ async def delete_all(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(unauthorized_text(), parse_mode='HTML')
         return
 
-    temp_emails.clear()
-    db_delete_all_emails()
-    await update.message.reply_text("🔥 <b>Saare emails delete ho gaye!</b>", parse_mode='HTML')
+    if is_admin(user.id):
+        temp_emails.clear()
+        db_delete_all_emails()
+        await update.message.reply_text("🔥 <b>All mailboxes have been deleted.</b>", parse_mode='HTML')
+    else:
+        to_del = [eid for eid, d in temp_emails.items() if d.get("created_by") == user.id]
+        for eid in to_del:
+            del temp_emails[eid]
+            db_delete_email(eid)
+        await update.message.reply_text(f"🔥 <b>Deleted {len(to_del)} of your mailbox(es).</b>", parse_mode='HTML')
 
 
 # ── /stats ────────────────────────────────────────────────────
@@ -4166,6 +4271,10 @@ async def history_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     email_id = context.args[0]
+    if not _owns_email(user.id, email_id):
+        await update.message.reply_text("❌ Mailbox not found or access denied.", parse_mode='HTML')
+        return
+
     rows = db_get_messages_for_email(email_id)
 
     if not rows:
@@ -4229,6 +4338,12 @@ def _ptb_main():
     app.add_handler(CommandHandler("history", history_cmd))
     app.add_handler(CommandHandler("menu",    menu_cmd))
     app.add_handler(CommandHandler("domain",  domain_cmd))
+    app.add_handler(CommandHandler("inbox",   inbox_check_cmd))
+    app.add_handler(CommandHandler("help",    help_cmd))
+    app.add_handler(CommandHandler("ping",    ping_cmd))
+    app.add_handler(CommandHandler("myinfo",  myinfo_cmd))
+    app.add_handler(CommandHandler("about",   about_cmd))
+    app.add_handler(CommandHandler("admin",   admin_panel_cmd))
 
     # ── Inline button support ──
     app.add_handler(CallbackQueryHandler(button_handler))
@@ -4745,26 +4860,71 @@ class FakeContext:
 
 
 # ── handler map ────────────────────────────────────────────────────────
+def sync_bot_commands():
+    """Populate Telegram's left-side Menu button cleanly (admin commands hidden from regular users)."""
+    user_cmds = [
+        {"command": "start",   "description": "Open main menu"},
+        {"command": "create",  "description": "Generate a temp email"},
+        {"command": "inbox",   "description": "Check your inbox"},
+        {"command": "list",    "description": "View your active mailboxes"},
+        {"command": "domain",  "description": "Browse available domains"},
+        {"command": "history", "description": "View saved messages"},
+        {"command": "delete",  "description": "Delete a mailbox by ID"},
+        {"command": "delall",  "description": "Delete all your mailboxes"},
+        {"command": "stats",   "description": "View usage statistics"},
+        {"command": "myinfo",  "description": "View your profile info"},
+        {"command": "help",    "description": "Show help & command guide"},
+    ]
+    admin_cmds = user_cmds + [
+        {"command": "admin",      "description": "Open Admin Panel"},
+        {"command": "broadcast",  "description": "Broadcast message to users"},
+        {"command": "ban",        "description": "Ban a user"},
+        {"command": "unban",      "description": "Unban a user"},
+        {"command": "addchannel", "description": "Add force-join channel"},
+        {"command": "channels",   "description": "Manage force-join channels"},
+        {"command": "logs",       "description": "View user logs"},
+        {"command": "dbinfo",     "description": "Database & backup status"},
+        {"command": "backup",     "description": "Backup database to GitHub"},
+    ]
+    try:
+        requests.post(f"{API}/setMyCommands", json={"commands": user_cmds}, timeout=15)
+        for aid in ADMIN_IDS:
+            requests.post(
+                f"{API}/setMyCommands",
+                json={"commands": admin_cmds, "scope": {"type": "chat", "chat_id": aid}},
+                timeout=15,
+            )
+    except Exception as e:
+        print(f"setMyCommands warning: {e}")
+
+
 COMMANDS = {
-    "start":   start,
-    "menu":    menu_cmd,
-    "allow":   allow_user_cmd,
-    "revoke":  revoke_user_cmd,
-    "allowed": allowed_cmd,
-    "logs":    logs_cmd,
-    "create":  create_email,
-    "list":    list_emails,
-    "allemails": all_emails_cmd,
-    "exportdb": export_db_cmd,
-    "importdb": import_db_cmd,
-    "backup":   backup_gh_cmd,
-    "dbinfo": db_info_cmd,
-    "delete":  delete_email,
-    "delall":  delete_all,
-    "stats":   stats_cmd,
-    "admins":  admins_cmd,
-    "history": history_cmd,
-    "domain":  domain_cmd,
+    "start":      start,
+    "menu":       menu_cmd,
+    "help":       help_cmd,
+    "ping":       ping_cmd,
+    "myinfo":     myinfo_cmd,
+    "about":      about_cmd,
+    "copyid":     copy_id_cmd,
+    "inbox":      inbox_check_cmd,
+    "admin":      admin_panel_cmd,
+    "allow":      allow_user_cmd,
+    "revoke":     revoke_user_cmd,
+    "allowed":    allowed_cmd,
+    "logs":       logs_cmd,
+    "create":     create_email,
+    "list":       list_emails,
+    "allemails":  all_emails_cmd,
+    "exportdb":   export_db_cmd,
+    "importdb":   import_db_cmd,
+    "backup":     backup_gh_cmd,
+    "dbinfo":     db_info_cmd,
+    "delete":     delete_email,
+    "delall":     delete_all,
+    "stats":      stats_cmd,
+    "admins":     admins_cmd,
+    "history":    history_cmd,
+    "domain":     domain_cmd,
     "broadcast":  broadcast_cmd,
     "ban":        ban_cmd,
     "unban":      unban_cmd,
@@ -4804,6 +4964,7 @@ async def main():
     print(f"✅ MTProto connected as @{me.username} ({me.id})")
     if me.username and not os.getenv("BOT_USERNAME"):
         BOT_USERNAME = me.username      # deep-link buttons use the real username automatically
+    await asyncio.to_thread(sync_bot_commands)
 
     # resume monitors for saved mailboxes
     for email_id, data in list(temp_emails.items()):
