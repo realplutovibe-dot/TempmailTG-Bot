@@ -63,8 +63,6 @@ _os.environ.setdefault("OPEN_ACCESS", "1")
 import hosting   # health web server + keep-alive + GitHub backup (hosting.py)
 
 
-
-
 # ==========================================================================
 #  SECTION 1 / 4  --  MAIL PROVIDERS
 # ==========================================================================
@@ -74,10 +72,8 @@ Multi-provider temporary email layer for tempmail_bot.py
 =========================================================
 Free, no-API-key providers that were live-tested:
 
-  * tempmailio   -> api.internal.temp-mail.io   (7 domains, custom names)
   * mailtm       -> api.mail.tm                 (1 domain, custom names)
   * inboxes      -> inboxes.com/api/v2          (18 domains, custom names)
-  * maildrop     -> api.maildrop.cc/graphql     (1 domain, custom names)
   * guerrilla    -> api.guerrillamail.com       (1 domain, custom names)
 
 Every provider is normalised to the same shape so the bot does not care
@@ -203,85 +199,6 @@ def _cached(provider, fetcher):
     except Exception as e:
         print(f"[domains] {provider} failed: {e}")
     return hit[1] if hit else []
-
-
-# ---------------------------------------------------------------------------
-#  PROVIDER: tempmail.io  (7 domains, custom names)
-# ---------------------------------------------------------------------------
-TMIO_BASE = "https://api.internal.temp-mail.io/api/v3"
-
-
-BLOCKED_DOMAINS = {"olipii.com"}
-
-
-def _tmio_domains():
-    r = _req("GET", f"{TMIO_BASE}/domains")
-    if r.status_code == 200:
-        return [
-            d["name"]
-            for d in r.json().get("domains", [])
-            if d.get("name") and d["name"].strip().lower() not in BLOCKED_DOMAINS
-        ]
-    return []
-
-
-def _tmio_create(name, domain):
-    payload = {}
-    if name:
-        payload["name"] = name
-    if domain:
-        payload["domain"] = domain
-    r = _req("POST", f"{TMIO_BASE}/email/new", json=payload)
-    if r.status_code not in (200, 201):
-        raise ProviderError(f"temp-mail.io error (HTTP {r.status_code}).")
-    data = r.json()
-    email = data.get("email")
-    if not email:
-        raise ProviderError("temp-mail.io ne email nahi di.")
-    return {
-        "email": email,
-        "provider": "tempmailio",
-        "token": data.get("token", ""),
-        "password": "",
-        "meta": {},
-    }
-
-
-def _tmio_messages(mb):
-    r = _req("GET", f"{TMIO_BASE}/email/{mb['email']}/messages")
-    if r.status_code != 200:
-        return []
-    out = []
-    for m in r.json() or []:
-        frm = m.get("from")
-        if isinstance(frm, dict):
-            frm = frm.get("address") or frm.get("name") or ""
-        out.append({
-            "id": str(m.get("id") or m.get("_id") or ""),
-            "from": frm or "Unknown",
-            "subject": m.get("subject") or "No Subject",
-            "created_at": m.get("created_at") or m.get("createdAt") or "",
-            "preview": (m.get("body_text") or "")[:120],
-        })
-    return out
-
-
-def _tmio_message(mb, mid):
-    r = _req("GET", f"{TMIO_BASE}/email/{mb['email']}/messages/{mid}")
-    if r.status_code != 200:
-        return None
-    m = r.json() or {}
-    frm = m.get("from")
-    if isinstance(frm, dict):
-        frm = frm.get("address") or frm.get("name") or ""
-    return {
-        "id": str(m.get("id") or mid),
-        "from": frm or "Unknown",
-        "subject": m.get("subject") or "No Subject",
-        "created_at": m.get("created_at") or m.get("createdAt") or "",
-        "html": m.get("body_html") or m.get("html") or "",
-        "text": m.get("body_text") or m.get("text") or m.get("body") or "",
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -439,63 +356,6 @@ def _inb_message(mb, mid):
 
 
 # ---------------------------------------------------------------------------
-#  PROVIDER: maildrop.cc  (1 domain, custom names)
-# ---------------------------------------------------------------------------
-MD_BASE = "https://api.maildrop.cc/graphql"
-
-
-def _md_graphql(query):
-    r = _req("POST", MD_BASE, json={"query": query})
-    if r.status_code != 200:
-        return {}
-    return r.json().get("data") or {}
-
-
-def _md_domains():
-    return ["maildrop.cc"]
-
-
-def _md_create(name, domain):
-    local = name or _rand(10)
-    return {"email": f"{local}@maildrop.cc", "provider": "maildrop",
-            "token": local, "password": "", "meta": {"mailbox": local}}
-
-
-def _md_messages(mb):
-    local = mb.get("meta", {}).get("mailbox") or mb["email"].split("@")[0]
-    q = '{ inbox(mailbox:"%s") { id subject mailfrom date } }' % local.replace('"', "")
-    data = _md_graphql("query " + q)
-    out = []
-    for m in data.get("inbox") or []:
-        out.append({
-            "id": str(m.get("id")),
-            "from": m.get("mailfrom") or "Unknown",
-            "subject": m.get("subject") or "No Subject",
-            "created_at": (m.get("date") or "").replace("T", " ")[:19],
-            "preview": "",
-        })
-    return out
-
-
-def _md_message(mb, mid):
-    local = mb.get("meta", {}).get("mailbox") or mb["email"].split("@")[0]
-    q = '{ message(mailbox:"%s", id:"%s") { id subject mailfrom date html data } }' % (
-        local.replace('"', ""), str(mid).replace('"', ""))
-    data = _md_graphql("query " + q)
-    m = data.get("message")
-    if not m:
-        return None
-    return {
-        "id": str(m.get("id") or mid),
-        "from": m.get("mailfrom") or "Unknown",
-        "subject": m.get("subject") or "No Subject",
-        "created_at": (m.get("date") or "").replace("T", " ")[:19],
-        "html": m.get("html") or "",
-        "text": m.get("data") or "",
-    }
-
-
-# ---------------------------------------------------------------------------
 #  PROVIDER: guerrillamail  (1 API domain, custom names)
 # ---------------------------------------------------------------------------
 GM_BASE = "https://api.guerrillamail.com/ajax.php"
@@ -555,14 +415,6 @@ def _gm_message(mb, mid):
 #  registry
 # ---------------------------------------------------------------------------
 PROVIDERS = {
-    "tempmailio": {
-        "label": "temp-mail.io",
-        "domains": _tmio_domains,
-        "create": _tmio_create,
-        "messages": _tmio_messages,
-        "message": _tmio_message,
-        "custom": True,
-    },
     "mailtm": {
         "label": "mail.tm",
         "domains": _mtm_domains,
@@ -577,14 +429,6 @@ PROVIDERS = {
         "create": _inb_create,
         "messages": _inb_messages,
         "message": _inb_message,
-        "custom": True,
-    },
-    "maildrop": {
-        "label": "maildrop.cc",
-        "domains": _md_domains,
-        "create": _md_create,
-        "messages": _md_messages,
-        "message": _md_message,
         "custom": True,
     },
     "guerrilla": {
@@ -604,20 +448,11 @@ DEFAULT_PROVIDER = "mailtm"
 #  public API used by the bot
 # ---------------------------------------------------------------------------
 
-TRUSTED_PROVIDER_ORDER = ["mailtm", "maildrop", "tempmailio", "inboxes", "guerrilla"]
-
-
 def all_domains():
-    """Return [{provider,label,domain}] ordered with trusted providers first."""
+    """Return [{provider,label,domain}] for every provider."""
     rows = []
-    ordered_keys = [k for k in TRUSTED_PROVIDER_ORDER if k in PROVIDERS] + [
-        k for k in PROVIDERS if k not in TRUSTED_PROVIDER_ORDER
-    ]
-    for key in ordered_keys:
-        p = PROVIDERS[key]
+    for key, p in PROVIDERS.items():
         for d in _cached(key, p["domains"]):
-            if (d or "").strip().lower() in BLOCKED_DOMAINS:
-                continue
             rows.append({"provider": key, "label": p["label"], "domain": d})
     return rows
 
@@ -2967,7 +2802,6 @@ async def export_db_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             + note(esc(e)), parse_mode='HTML')
 
 
-
 async def maintenance_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Admin-only: toggle maintenance mode, backup DB to GitHub when ON, and notify all users."""
     user = update.effective_user
@@ -4762,7 +4596,6 @@ async def providercheck_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(err_text, parse_mode='HTML')
 
 
-
 # ── Domain status persistence & health check helpers ──────────
 LAST_PROVIDER_CHECK = {}  # user_id -> { "results": [ {provider, label, domain, sample_email, ok, reason} ], "ts": float }
 PENDING_DOMAIN_MARK = {}  # user_id -> { "mode": "toggle_list" | "text_input", "msg_id": int | None }
@@ -4972,7 +4805,6 @@ def _build_providercheck_mark_keyboard(user_id: int):
 
     rows.append([B("Done & Preview /domain", cb="cmd:domain", icon="globe", style=PRIMARY)])
     return InlineKeyboardMarkup(rows)
-
 
 
 def _ptb_main():
