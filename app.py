@@ -89,7 +89,7 @@ import random
 import re
 import string
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 import requests
 
@@ -146,11 +146,41 @@ def _clean_name(name):
     return re.sub(r"[^a-z0-9._-]", "", name)
 
 
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def now_ist() -> str:
+    """Current timestamp formatted in Indian Standard Time (IST, UTC+5:30)."""
+    return datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def to_ist(val) -> str:
+    """Convert Unix timestamps or ISO-8601/UTC strings into IST (YYYY-MM-DD HH:MM:SS)."""
+    if not val:
+        return now_ist()
+    s = str(val).strip()
+    try:
+        if s.isdigit():
+            return datetime.fromtimestamp(int(s), tz=IST).strftime("%Y-%m-%d %H:%M:%S")
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(IST).strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+            try:
+                dt = datetime.strptime(s[:19], fmt).replace(tzinfo=timezone.utc)
+                return dt.astimezone(IST).strftime("%Y-%m-%d %H:%M:%S")
+            except Exception:
+                continue
+        return s
+
+
 def _iso(ts):
     try:
-        return datetime.fromtimestamp(int(ts), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        return datetime.fromtimestamp(int(ts), tz=IST).strftime("%Y-%m-%d %H:%M:%S")
     except Exception:
-        return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        return now_ist()
 
 
 # ---------------------------------------------------------------------------
@@ -704,6 +734,7 @@ def to_plain(s: str) -> str:
     """Rich HTML -> something sendMessage(parse_mode=HTML) understands."""
     if not s:
         return s
+    s = re.sub(r"<tg-emoji[^>]*>(.*?)</tg-emoji>", r"\1", s, flags=re.S)
     s = re.sub(r"<tg-button-row[^>]*>", "", s)
     s = re.sub(r"</tg-button-row>", "", s)
     s = re.sub(r"<tg-button[^>]*>.*?</tg-button>", "", s, flags=re.S)
@@ -1397,6 +1428,11 @@ def init_db():
                 added_at    TEXT NOT NULL,
                 active      INTEGER NOT NULL DEFAULT 1
             );
+
+            CREATE TABLE IF NOT EXISTS bot_settings (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
         """)
 
         # ── Migration: store raw_html on received_messages for on-demand HTML export ──
@@ -1414,6 +1450,32 @@ def init_db():
 
 def is_admin(user_id: int) -> bool:
     return user_id in ADMIN_IDS
+
+
+def is_maintenance() -> bool:
+    try:
+        with get_db(track=False) as conn:
+            row = conn.execute(
+                "SELECT value FROM bot_settings WHERE key = 'maintenance'"
+            ).fetchone()
+        return bool(row and row["value"] == "1")
+    except Exception:
+        return False
+
+
+def set_maintenance(enabled: bool):
+    with get_db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO bot_settings (key, value) VALUES ('maintenance', ?)",
+            ("1" if enabled else "0",),
+        )
+
+
+def maintenance_notice_text() -> str:
+    return (
+        "<b>Bot is under maintenance</b>\n"
+        "You'll be notified as soon as bot gets back on."
+    )
 
 
 # Public mode: koi bhi Telegram user bina /allow ke bot use kar sakta hai.
@@ -1451,7 +1513,7 @@ def _owns_email(user_id: int, email_id: str) -> bool:
 
 
 def db_allow_user(user_id: int, allowed_by: int):
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now = now_ist()
     with get_db() as conn:
         conn.execute("""
             INSERT OR IGNORE INTO allowed_users (user_id, allowed_by, allowed_at)
@@ -1478,7 +1540,7 @@ def db_get_allowed_users():
 # ── User helpers ──────────────────────────────────────────────
 
 def upsert_user(user_id: int, username: str = None, full_name: str = None):
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now = now_ist()
     changed = True
     # track=False: a plain "last_active" bump on every message must NOT trigger a
     # GitHub backup. Only new users / changed names do.
@@ -1510,7 +1572,7 @@ def is_banned(user_id: int) -> bool:
 
 
 def db_ban_user(user_id: int, by: int, reason: str = None):
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now = now_ist()
     with get_db() as conn:
         conn.execute(
             "INSERT OR REPLACE INTO banned_users (user_id, banned_by, banned_at, reason) "
@@ -1532,7 +1594,7 @@ def db_get_banned():
 
 # ── Force-join helpers ───────────────────────────────────────
 def db_add_channel(chat_id: str, title: str, invite_link: str, by: int):
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now = now_ist()
     with get_db() as conn:
         conn.execute(
             "INSERT OR REPLACE INTO force_join "
@@ -1874,12 +1936,40 @@ def get_message(token, msg_id):
     return None
 
 
+_ANCHOR_TAG_RE = re.compile(
+    r'<a\b[^>]*?\bhref\s*=\s*["\'](https?://[^"\'<>\s]+)["\'][^>]*>(.*?)</a>',
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _preserve_anchor_tag(match):
+    raw_url = unescape(match.group(1)).strip()
+    inner_html = match.group(2) or ""
+    label = re.sub(r"<[^>]+>", " ", unescape(inner_html))
+    label = re.sub(r"\s+", " ", label).strip()
+    if not label:
+        return f" {raw_url} "
+    if label.lower().startswith(("http://", "https://")):
+        return f" {raw_url} "
+    try:
+        parsed = urlparse(raw_url)
+        host = (parsed.netloc or "").lower()
+        path = (parsed.path or "").lower()
+    except Exception:
+        return f" {label} "
+    if not host or _ASSET_EXT_RE.search(path) or _NOISE_URL_RE.search(raw_url):
+        return f" {label} "
+    safe_label = label.replace("[[", "[").replace("]]", "]").replace("|", " - ")
+    return f" [[LINK:{raw_url}|{safe_label}]] "
+
+
 def clean_text(text):
     if not text or not isinstance(text, str):
         return ""
     text = unescape(text)
     text = re.sub(r'<style[^>]*>.*?</style>', '', text, flags=re.DOTALL)
     text = re.sub(r'<script[^>]*>.*?</script>', '', text, flags=re.DOTALL)
+    text = _ANCHOR_TAG_RE.sub(_preserve_anchor_tag, text)
     text = re.sub(r'<br\s*/?>', '\n', text, flags=re.IGNORECASE)
     text = re.sub(r'</p>', '\n', text, flags=re.IGNORECASE)
     text = re.sub(r'<[^>]+>', ' ', text)
@@ -1953,22 +2043,30 @@ def _link_label(url: str) -> str:
         return "Open Link"
 
 
+_LINK_TOKEN_RE = re.compile(
+    r'\[\[LINK:(https?://[^|\]\s]+)\|([^\]]+)\]\]|(https?://[^\s\)\]\'\"<>]+)'
+)
+
+
 def format_body_with_links(body: str) -> str:
-    """Escape HTML in email body while rendering URLs as clickable blue links."""
+    """Escape HTML in email body while rendering preserved anchors & URLs as clickable blue links."""
     if not body:
         return "(No body content)"
-    url_re = re.compile(r'(https?://[^\s\)\]\'\"<>]+)')
     parts = []
     last = 0
-    for m in url_re.finditer(body):
+    for m in _LINK_TOKEN_RE.finditer(body):
         parts.append(esc(body[last:m.start()]))
-        raw_url = m.group(1)
-        trail = ""
-        while raw_url and raw_url[-1] in ".,;:!?":
-            trail = raw_url[-1] + trail
-            raw_url = raw_url[:-1]
-        safe_href = _escape(raw_url, quote=True)
-        parts.append(f'<a href="{safe_href}">{esc(raw_url)}</a>{esc(trail)}')
+        if m.group(1) and m.group(2):
+            safe_href = _escape(m.group(1), quote=True)
+            parts.append(f'<a href="{safe_href}">{esc(m.group(2))}</a>')
+        else:
+            raw_url = m.group(3)
+            trail = ""
+            while raw_url and raw_url[-1] in ".,;:!?":
+                trail = raw_url[-1] + trail
+                raw_url = raw_url[:-1]
+            safe_href = _escape(raw_url, quote=True)
+            parts.append(f'<a href="{safe_href}">{esc(raw_url)}</a>{esc(trail)}')
         last = m.end()
     parts.append(esc(body[last:]))
     return "".join(parts)
@@ -2000,6 +2098,8 @@ def build_message_keyboard(links, mid: int, email_id: str, include_nav: bool = T
 
 
 def build_email_txt(from_addr, subject, received_at, body, links):
+    if body:
+        body = re.sub(r'\[\[LINK:(https?://[^|\]\s]+)\|([^\]]+)\]\]', r'\2 (\1)', body)
     lines = [
         "=" * 60, "  TEMP MAIL - INCOMING EMAIL", "=" * 60,
         f"From    : {from_addr}",
@@ -2064,7 +2164,7 @@ async def monitor_email(email, token, bot, chat_id, provider="mailtm", meta=None
                 from_addr   = content.get('from') or 'Unknown'
                 if isinstance(from_addr, dict):
                     from_addr = from_addr.get('address', 'Unknown')
-                received_at = content.get('created_at') or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                received_at = to_ist(content.get('created_at'))
 
                 raw_html = content.get('html') or ''
                 raw_body = raw_html or content.get('text') or ''
@@ -2414,6 +2514,9 @@ def email_card_keyboard(email_id):
     return InlineKeyboardMarkup(kb)
 
 
+INBOX_LAST_MSG = {}  # (chat_id, email_id) -> last inbox card message_id
+
+
 async def show_email_card(chat_id, email_id, bot, edit_message_id=None):
     data = temp_emails.get(email_id)
     if not data or not _owns_email(chat_id, email_id):
@@ -2425,16 +2528,23 @@ async def show_email_card(chat_id, email_id, bot, edit_message_id=None):
         return
     text = email_card_text(email_id, data)
     kb = email_card_keyboard(email_id)
+
+    # Delete the previous inbox card message (vaporize animation) so refreshes never stack
+    to_delete = set()
     if edit_message_id:
+        to_delete.add(edit_message_id)
+    prev_id = INBOX_LAST_MSG.pop((chat_id, email_id), None)
+    if prev_id:
+        to_delete.add(prev_id)
+    for mid_del in to_delete:
         try:
-            await bot.edit_message_text(
-                chat_id=chat_id, message_id=edit_message_id,
-                text=text, parse_mode='HTML', reply_markup=kb,
-            )
-            return
+            await bot.delete_message(chat_id, mid_del)
         except Exception:
             pass
-    await bot.send_message(chat_id=chat_id, text=text, parse_mode='HTML', reply_markup=kb)
+
+    sent = await bot.send_message(chat_id=chat_id, text=text, parse_mode='HTML', reply_markup=kb)
+    if getattr(sent, "message_id", None):
+        INBOX_LAST_MSG[(chat_id, email_id)] = sent.message_id
 
 
 def _live_otp_lookup(mailbox, limit=8):
@@ -2453,7 +2563,7 @@ def _live_otp_lookup(mailbox, limit=8):
                 frm = content.get("from") or "Unknown"
                 if isinstance(frm, dict):
                     frm = frm.get("address", "Unknown")
-                return otp, subject, frm, content.get("created_at", "")
+                return otp, subject, frm, to_ist(content.get("created_at", ""))
     except Exception as e:
         print(f"Live OTP error: {e}")
     return None, None, None, None
@@ -2523,7 +2633,7 @@ async def show_message(chat_id, mid, bot):
         f"📩 <b>Message</b>\n\n"
         f"👤 <b>From:</b> {md_escape(row['from_addr'], 60)}\n"
         f"📌 <b>Subject:</b> {md_escape(row['subject'], 80)}\n"
-        f"🕒 <b>Time:</b> {esc(row['received_at'])}\n"
+        f"🕒 <b>Time:</b> {esc(to_ist(row['received_at']))}\n"
     )
     if row["otp"]:
         header += f"🔑 <b>OTP:</b> <code>{esc(row['otp'])}</code>\n"
@@ -2670,10 +2780,13 @@ def admin_panel_html() -> str:
         ]),
         ("Database", "doc", [
             ("Backup DB",    "exportdb",   "success", "\U0001F4C4"),
+            ("Readable JSON","exportjson", "primary", "\U0001F4CB"),
             ("Import DB",    "importdb",   "danger",  "\U0001F504"),
             ("DB Info",      "dbinfo",     "primary", "\U0001F4CA"),
         ]),
         ("System & Info", "gear", [
+            ("Maintenance: ON" if is_maintenance() else "Maintenance: OFF",
+                             "maintenance", "danger" if is_maintenance() else "success", "\u2699"),
             ("Stats",        "stats",      "primary", "\U0001F4CA"),
             ("Logs",         "logs",       "primary", "\U0001F4CB"),
             ("Admins",       "admins",     "success", "\U0001F451"),
@@ -2691,6 +2804,7 @@ def admin_panel_html() -> str:
         ("Banned Users", str(n_banned)),
         ("Force-Join Channels", str(n_chan)),
         ("Admins", str(n_admin)),
+        ("Maintenance Mode", "ON" if is_maintenance() else "OFF"),
     ], head=["Metric", "Value"]))
 
     k = 0
@@ -2781,10 +2895,11 @@ async def db_info_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                            head=["Item", "Value"]))
     await update.message.reply_text(
         html, parse_mode='HTML',
-        reply_markup=InlineKeyboardMarkup([[
-            B("Backup DB", cb="cmd:exportdb", icon="doc", style=PRIMARY),
-            B("Import DB", cb="cmd:importdb", icon="refresh", style=DANGER),
-        ]]))
+        reply_markup=InlineKeyboardMarkup([
+            [B("Backup DB (.db)", cb="cmd:exportdb", icon="doc", style=PRIMARY),
+             B("Readable JSON", cb="cmd:exportjson", icon="clipboard", style=SUCCESS)],
+            [B("Import DB", cb="cmd:importdb", icon="refresh", style=DANGER)],
+        ]))
 
 
 async def export_db_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2795,7 +2910,7 @@ async def export_db_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(unauthorized_text(), parse_mode='HTML')
         return
 
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    ts = datetime.now(IST).strftime("%Y%m%d_%H%M%S")
     fname = "tempmail_bot_" + ts + ".db"
     cap = (hero("Database Backup", "Poora DB file ke roop me", "doc")
            + db_stats_table()
@@ -2807,7 +2922,8 @@ async def export_db_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             r = requests.post(
                 f"{API}/sendDocument",
                 data={"chat_id": str(user.id),
-                      "caption": to_plain(cap)[:1000]},
+                      "caption": to_plain(cap)[:1000],
+                      "parse_mode": "HTML"},
                 files={"document": (fname, fh,
                                     "application/x-sqlite3")},
                 timeout=120)
@@ -2826,6 +2942,162 @@ async def export_db_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             hero("Backup Failed", "File bhej nahi paya", "warning")
             + note(esc(e)), parse_mode='HTML')
+
+
+
+async def maintenance_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin-only: toggle maintenance mode, backup DB to GitHub when ON, and notify all users."""
+    user = update.effective_user
+    upsert_user(user.id, user.username, user.full_name)
+    if not is_admin(user.id):
+        await update.message.reply_text(unauthorized_text(), parse_mode='HTML')
+        return
+
+    new_state = not is_maintenance()
+    set_maintenance(new_state)
+
+    if new_state:
+        status_msg = await update.message.reply_text(
+            "⏳ <b>Enabling Maintenance Mode...</b>\n"
+            "Backing up latest dataset to GitHub and notifying users...",
+            parse_mode='HTML',
+        )
+        gh_note = "GitHub backup disabled"
+        if hosting.ENABLED:
+            ok, info = await asyncio.to_thread(hosting.backup_now, "maintenance")
+            gh_note = f"{'✅' if ok else '⚠️'} {esc(info)}"
+
+        broadcast_msg = (
+            "<b>Bot is under maintenance</b>\n"
+            "You'll be notified as soon as bot gets back on."
+        )
+        users = db_get_all_users()
+        sent = failed = 0
+        for u in users:
+            uid = u["user_id"]
+            if is_banned(uid):
+                continue
+            try:
+                await context.bot.send_message(
+                    chat_id=uid, text=broadcast_msg, parse_mode='HTML'
+                )
+                sent += 1
+            except Exception:
+                failed += 1
+            await asyncio.sleep(0.05)
+
+        summary = (
+            f"🔧 <b>Maintenance Mode: ON</b>\n\n"
+            f"• <b>GitHub Backup:</b> {gh_note}\n"
+            f"• <b>Users Notified:</b> {sent} (Failed: {failed})\n"
+            f"• <b>Time (IST):</b> {now_ist()}"
+        )
+        try:
+            await status_msg.edit_text(summary, parse_mode='HTML')
+        except Exception:
+            await update.message.reply_text(summary, parse_mode='HTML')
+    else:
+        status_msg = await update.message.reply_text(
+            "⏳ <b>Disabling Maintenance Mode...</b>\n"
+            "Notifying all users that the bot is back online...",
+            parse_mode='HTML',
+        )
+        broadcast_msg = "<b>BOT IS ONLINE</b>"
+        users = db_get_all_users()
+        sent = failed = 0
+        for u in users:
+            uid = u["user_id"]
+            if is_banned(uid):
+                continue
+            try:
+                await context.bot.send_message(
+                    chat_id=uid, text=broadcast_msg, parse_mode='HTML'
+                )
+                sent += 1
+            except Exception:
+                failed += 1
+            await asyncio.sleep(0.05)
+
+        summary = (
+            f"✅ <b>Maintenance Mode: OFF</b>\n\n"
+            f"• <b>Broadcast Sent:</b> <b>BOT IS ONLINE</b>\n"
+            f"• <b>Users Notified:</b> {sent} (Failed: {failed})\n"
+            f"• <b>Time (IST):</b> {now_ist()}"
+        )
+        try:
+            await status_msg.edit_text(summary, parse_mode='HTML')
+        except Exception:
+            await update.message.reply_text(summary, parse_mode='HTML')
+
+
+async def export_json_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin-only: export a clean, human-readable JSON snapshot of the entire database."""
+    user = update.effective_user
+    upsert_user(user.id, user.username, user.full_name)
+    if not is_admin(user.id):
+        await update.message.reply_text(unauthorized_text(), parse_mode='HTML')
+        return
+
+    with get_db(track=False) as conn:
+        users = [dict(r) for r in conn.execute("SELECT * FROM users ORDER BY first_seen DESC").fetchall()]
+        allowed = [dict(r) for r in conn.execute("SELECT * FROM allowed_users ORDER BY allowed_at DESC").fetchall()]
+        banned = [dict(r) for r in conn.execute("SELECT * FROM banned_users ORDER BY banned_at DESC").fetchall()]
+        channels = [dict(r) for r in conn.execute("SELECT * FROM force_join ORDER BY id").fetchall()]
+        emails = []
+        for r in conn.execute("SELECT * FROM emails ORDER BY created DESC").fetchall():
+            d = dict(r)
+            try:
+                d["meta"] = json.loads(d["meta"]) if d.get("meta") else {}
+            except Exception:
+                pass
+            emails.append(d)
+        messages = []
+        for r in conn.execute(
+            "SELECT id, email_id, msg_id, from_addr, subject, body, otp, links, received_at "
+            "FROM received_messages ORDER BY id DESC"
+        ).fetchall():
+            d = dict(r)
+            d["received_at"] = to_ist(d.get("received_at"))
+            try:
+                d["links"] = json.loads(d["links"]) if d.get("links") else []
+            except Exception:
+                pass
+            messages.append(d)
+
+    snapshot = {
+        "exported_at_ist": now_ist(),
+        "maintenance_mode": is_maintenance(),
+        "summary": {
+            "users": len(users),
+            "allowed_users": len(allowed),
+            "banned_users": len(banned),
+            "force_join_channels": len(channels),
+            "mailboxes": len(emails),
+            "received_messages": len(messages),
+        },
+        "users": users,
+        "allowed_users": allowed,
+        "banned_users": banned,
+        "force_join_channels": channels,
+        "mailboxes": emails,
+        "received_messages": messages,
+    }
+
+    payload_bytes = json.dumps(snapshot, indent=2, ensure_ascii=False).encode("utf-8")
+    ts = datetime.now(IST).strftime("%Y%m%d_%H%M%S")
+    fname = f"tempmail_readable_{ts}.json"
+    cap = (
+        f"📋 <b>Human-Readable Database Snapshot</b>\n"
+        f"🕒 <b>Exported (IST):</b> {now_ist()}\n"
+        f"👥 <b>Users:</b> {len(users)} • 📧 <b>Mailboxes:</b> {len(emails)} • 📨 <b>Messages:</b> {len(messages)}"
+    )
+    await context.bot.send_document(
+        chat_id=user.id,
+        document=payload_bytes,
+        filename=fname,
+        caption=cap,
+        parse_mode='HTML',
+    )
 
 
 async def import_db_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2865,7 +3137,7 @@ async def db_restore(path, bot, chat_id):
         return False
 
     os.makedirs(DB_BACKUP_DIR, exist_ok=True)
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    ts = datetime.now(IST).strftime("%Y%m%d_%H%M%S")
     bak = os.path.join(DB_BACKUP_DIR, "backup_" + ts + ".db")
     try:
         if os.path.exists(DB_PATH):
@@ -2938,6 +3210,10 @@ async def send_banner(bot, chat_id, caption=None, reply_markup=None,
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     upsert_user(user.id, user.username, user.full_name)
+
+    if not is_admin(user.id) and is_maintenance():
+        await update.message.reply_text(maintenance_notice_text(), parse_mode='HTML')
+        return
 
     if not is_allowed(user.id):
         await update.message.reply_text(unauthorized_text(), parse_mode='HTML')
@@ -3016,6 +3292,8 @@ COMMAND_MAP = {
     "exportdb":   "export_db_cmd",
     "importdb":   "import_db_cmd",
     "dbinfo":     "db_info_cmd",
+    "exportjson": "export_json_cmd",
+    "maintenance":"maintenance_cmd",
     "inboxcheck": "inbox_check_cmd",
     "copyid":     "copy_id_cmd",
     "help":       "help_cmd",
@@ -3047,6 +3325,12 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 chat_id=user.id, text=menu_text(user.id),
                 parse_mode='HTML', reply_markup=build_main_keyboard(user.id),
             )
+        return
+
+    if not is_admin(user.id) and is_maintenance():
+        await context.bot.send_message(
+            chat_id=user.id, text=maintenance_notice_text(), parse_mode='HTML'
+        )
         return
 
     if not is_allowed(user.id):
@@ -3310,6 +3594,10 @@ async def text_input_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
     """Handles text sent after pressing a button that needs an argument."""
     user = update.effective_user
     upsert_user(user.id, user.username, user.full_name)
+
+    if not is_admin(user.id) and is_maintenance():
+        await update.message.reply_text(maintenance_notice_text(), parse_mode='HTML')
+        return
 
     action = PENDING.get(user.id)
     if not action:
@@ -3791,7 +4079,7 @@ async def create_email(update: Update, context: ContextTypes.DEFAULT_TYPE, domai
         provider = mbx.get("provider", "mailtm")
         meta     = mbx.get("meta", {})
         email_id = generate_random_string(8)
-        created  = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        created  = now_ist()
 
         temp_emails[email_id] = {
             "email": email, "token": token, "password": password,
@@ -4289,7 +4577,7 @@ async def history_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         text += (
             f"👤 From: {md_escape(row['from_addr'], 60)}\n"
             f"📌 Subject: {md_escape(row['subject'], 90)}\n"
-            f"📅 {row['received_at']}"
+            f"📅 {esc(to_ist(row['received_at']))}"
             f"{otp_part}\n"
             f"──────────────\n"
         )
@@ -4343,7 +4631,9 @@ def _ptb_main():
     app.add_handler(CommandHandler("ping",    ping_cmd))
     app.add_handler(CommandHandler("myinfo",  myinfo_cmd))
     app.add_handler(CommandHandler("about",   about_cmd))
-    app.add_handler(CommandHandler("admin",   admin_panel_cmd))
+    app.add_handler(CommandHandler("admin",       admin_panel_cmd))
+    app.add_handler(CommandHandler("maintenance", maintenance_cmd))
+    app.add_handler(CommandHandler("exportjson",  export_json_cmd))
 
     # ── Inline button support ──
     app.add_handler(CallbackQueryHandler(button_handler))
@@ -4730,12 +5020,21 @@ class BotShim:
         buf = io.BytesIO(data)
         buf.name = name
         cap = None
+        cap_pm = None
         if caption:
-            cap = to_plain(_premium(caption, "HTML")) if is_rich(caption) else _premium(caption, parse_mode)
+            if is_rich(caption):
+                cap = to_plain(_premium(caption, "HTML"))
+                cap_pm = "html"
+            elif str(parse_mode).upper() == "HTML":
+                cap = _premium(caption, "HTML")
+                cap_pm = "html"
+            else:
+                cap = str(caption)
+                cap_pm = _pm(parse_mode)
             if len(cap) > 1000:
                 cap = cap[:1000] + "\u2026"
         m = await self.client.send_file(
-            chat_id, buf, caption=cap, parse_mode=None,
+            chat_id, buf, caption=cap, parse_mode=cap_pm,
             buttons=_buttons(reply_markup), force_document=True,
             attributes=[DocumentAttributeFilename(name)],
         )
@@ -4883,7 +5182,9 @@ def sync_bot_commands():
         {"command": "addchannel", "description": "Add force-join channel"},
         {"command": "channels",   "description": "Manage force-join channels"},
         {"command": "logs",       "description": "View user logs"},
+        {"command": "maintenance","description": "Toggle maintenance mode"},
         {"command": "dbinfo",     "description": "Database & backup status"},
+        {"command": "exportjson", "description": "Export readable JSON backup"},
         {"command": "backup",     "description": "Backup database to GitHub"},
     ]
     try:
@@ -4919,6 +5220,8 @@ COMMANDS = {
     "importdb":   import_db_cmd,
     "backup":     backup_gh_cmd,
     "dbinfo":     db_info_cmd,
+    "exportjson": export_json_cmd,
+    "maintenance":maintenance_cmd,
     "delete":     delete_email,
     "delall":     delete_all,
     "stats":      stats_cmd,
@@ -4983,6 +5286,11 @@ async def main():
         name = parts[0][1:].split("@")[0].lower()
         fn = COMMANDS.get(name)
         if not fn:
+            return
+        if not is_admin(event.sender_id) and is_maintenance():
+            await bot.send_message(
+                event.chat_id, maintenance_notice_text(), parse_mode="HTML"
+            )
             return
         ctx = FakeContext(bot, args=parts[1:])
         upd = FakeUpdate(event, bot, event.chat_id)
